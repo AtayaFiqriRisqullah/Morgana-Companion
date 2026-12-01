@@ -11059,7 +11059,9 @@ class WeatherDialog(P5FluidPanel):
         srch_row = QHBoxLayout()
         srch_row.setSpacing(_sc(6, sc, 4))
         self._search_input = QLineEdit()
-        self._search_input.setPlaceholderText("Cari kota/daerah (mis. Yogyakarta, Bandung, Tokyo)...")
+        self._search_input.setPlaceholderText(
+            "Cari desa/kecamatan/kota (mis. Gejayan, Sleman, DIY atau -7.75, 110.39)..."
+        )
         self._search_input.setFixedHeight(_sc(28, sc, 24))
         self._search_input.returnPressed.connect(self._on_search_clicked)
         srch_row.addWidget(self._search_input, 1)
@@ -11075,7 +11077,9 @@ class WeatherDialog(P5FluidPanel):
         srch_row.addWidget(close_add)
         al.addLayout(srch_row)
 
-        self._search_status = QLabel("Pilih preset cepat atau cari nama kota (maks 10 lokasi):")
+        self._search_status = QLabel(
+            "Pilih preset cepat, cari desa/kecamatan/kota, atau ketik koordinat (maks 10 lokasi):"
+        )
         self._search_status.setObjectName("tip")
         self._search_status.setWordWrap(True)
         al.addWidget(self._search_status)
@@ -11118,20 +11122,13 @@ class WeatherDialog(P5FluidPanel):
 
         h_top = QHBoxLayout()
         h_top.setSpacing(_sc(8, sc, 5))
-        city_col = QVBoxLayout()
-        city_col.setSpacing(2)
         self._hero_city_lbl = QLabel("Yogyakarta")
         self._hero_city_lbl.setMinimumHeight(_sc(28, sc, 22))
         self._hero_city_lbl.setStyleSheet(
             f'color: #FFFFFF; font-family: "Anton", "Barlow Condensed", sans-serif; '
             f'font-size: {_sc(20, sc, 15)}px;'
         )
-        city_col.addWidget(self._hero_city_lbl)
-        self._hero_region_lbl = QLabel("")
-        self._hero_region_lbl.setObjectName("tip")
-        self._hero_region_lbl.setMinimumHeight(_sc(16, sc, 13))
-        city_col.addWidget(self._hero_region_lbl)
-        h_top.addLayout(city_col, 1)
+        h_top.addWidget(self._hero_city_lbl, 1)
 
         self._prim_btn = self._btn("★ UTAMA", variant="gold", display=True, px=9)
         self._prim_btn.setFixedHeight(_sc(24, sc, 20))
@@ -11143,6 +11140,21 @@ class WeatherDialog(P5FluidPanel):
         self._del_loc_btn.clicked.connect(self._remove_selected_location)
         h_top.addWidget(self._del_loc_btn, 0, Qt.AlignmentFlag.AlignTop)
         hl.addLayout(h_top)
+
+        reg_row = QHBoxLayout()
+        reg_row.setSpacing(_sc(7, sc, 5))
+        self._source_pill = QLabel("OPEN-METEO")
+        self._source_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._source_pill.setFixedHeight(_sc(20, sc, 17))
+        self._source_pill.hide()
+        reg_row.addWidget(self._source_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._hero_region_lbl = QLabel("")
+        self._hero_region_lbl.setObjectName("tip")
+        self._hero_region_lbl.setWordWrap(True)
+        self._hero_region_lbl.setMinimumHeight(_sc(16, sc, 13))
+        reg_row.addWidget(self._hero_region_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        hl.addLayout(reg_row)
 
         h_mid = QHBoxLayout()
         h_mid.setSpacing(_sc(12, sc, 8))
@@ -11188,18 +11200,29 @@ class WeatherDialog(P5FluidPanel):
         hl.addWidget(self._morgana_tip_lbl)
         self._main_lay.addWidget(hero_card)
 
-        # Hourly 3-Hour Outlook Card
+        # Hourly Per-1-Hour Outlook Card (scrollable horizontal strip for 8 slots)
         hr_card = _make_card()
         hr_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         hrl = QVBoxLayout(hr_card)
         hrl.setContentsMargins(_sc(12, sc, 9), _sc(9, sc, 7), _sc(12, sc, 9), _sc(9, sc, 7))
         hrl.setSpacing(_sc(6, sc, 4))
-        hr_hdr = QLabel("PRAKIRAAN PER 3 JAM")
+        hr_hdr = QLabel("PRAKIRAAN PER JAM")
         hr_hdr.setObjectName("section")
         hrl.addWidget(hr_hdr)
-        self._hourly_row = QHBoxLayout()
-        self._hourly_row.setSpacing(_sc(6, sc, 4))
-        hrl.addLayout(self._hourly_row)
+        self._hourly_scroll = QScrollArea()
+        self._hourly_scroll.setWidgetResizable(True)
+        self._hourly_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._hourly_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._hourly_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._hourly_scroll.setFixedHeight(_sc(118, sc, 98))
+        self._hourly_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        hr_inner = QWidget()
+        hr_inner.setStyleSheet("background: transparent;")
+        self._hourly_row = QHBoxLayout(hr_inner)
+        self._hourly_row.setContentsMargins(0, 0, 0, 2)
+        self._hourly_row.setSpacing(_sc(5, sc, 4))
+        self._hourly_scroll.setWidget(hr_inner)
+        hrl.addWidget(self._hourly_scroll)
         self._main_lay.addWidget(hr_card)
 
         # 5-Day Forecast Card
@@ -11273,10 +11296,35 @@ class WeatherDialog(P5FluidPanel):
                 f"background: #123322; color: #5CE09A; border: 1px solid #246845; {base_css}"
             )
         else:
-            self._status_badge.setText("OPEN-METEO")
+            self._status_badge.setText("HYBRID")
             self._status_badge.setStyleSheet(
                 f"background: #222634; color: #9FA6BA; border: 1px solid #353B4E; {base_css}"
             )
+
+    def _style_source_pill(self, source: str) -> None:
+        sc = self._ui_scale
+        src_u = (source or "Open-Meteo").upper()
+        pad_x = _sc(7, sc, 5)
+        px = _sc(9, sc, 8)
+        base_css = (
+            f'border-radius: 4px; padding: 1px {pad_x}px; '
+            f'font-family: "Barlow Condensed", sans-serif; '
+            f'font-size: {px}px; font-weight: 800; letter-spacing: 0.5px;'
+        )
+        self._source_pill.setText(src_u)
+        if "BMKG" in src_u and "OPEN-METEO" in src_u:
+            self._source_pill.setStyleSheet(
+                f"background: #102F22; color: #5CE09A; border: 1px solid #26704B; {base_css}"
+            )
+        elif "BMKG" in src_u:
+            self._source_pill.setStyleSheet(
+                f"background: #332910; color: #FAD02C; border: 1px solid #6E5818; {base_css}"
+            )
+        else:
+            self._source_pill.setStyleSheet(
+                f"background: #1F2433; color: #9FA6BA; border: 1px solid #353B4E; {base_css}"
+            )
+        self._source_pill.show()
 
     def apply_weather_result(self, res: WeatherFetchResult) -> None:
         self._busy = False
@@ -11301,17 +11349,20 @@ class WeatherDialog(P5FluidPanel):
         self._search_btn.setEnabled(True)
         _clear_layout(self._search_results_lay)
         if not res.ok:
-            self._search_status.setText(res.error or "Pencarian kota gagal.")
+            self._search_status.setText(res.error or "Pencarian lokasi gagal.")
             return
         if not res.results:
-            self._search_status.setText("Kota tidak ditemukan. Coba nama kota/kabupaten terdekat.")
+            self._search_status.setText(
+                "Lokasi tidak ditemukan. Coba format 'Desa, Kecamatan, Kab/Kota' atau koordinat."
+            )
             return
         self._search_status.setText(f"Ditemukan {len(res.results)} lokasi — klik untuk menambahkan:")
-        for item in res.results[:6]:
+        for item in res.results[:7]:
             row = QHBoxLayout()
             row.setSpacing(_sc(6, sc, 4))
             reg = f" — {item['region']}" if item.get("region") else ""
             lbl = QLabel(f"{item['name']}{reg}")
+            lbl.setWordWrap(True)
             lbl.setStyleSheet(f"color: #ECEEF5; font-size: {_sc(12, sc, 10)}px;")
             row.addWidget(lbl, 1)
             add_b = self._btn("+ TAMBAH", variant="mint", display=True, px=9)
@@ -11338,7 +11389,7 @@ class WeatherDialog(P5FluidPanel):
             return
         q = self._search_input.text().strip()
         if len(q) < 2:
-            self.nudge_input(self._search_input, "Ketik minimal 2 huruf nama kota!", tone="warn")
+            self.nudge_input(self._search_input, "Ketik minimal 2 huruf nama desa/kecamatan/kota!", tone="warn")
             return
         self._search_busy = True
         self._search_btn.setEnabled(False)
@@ -11352,6 +11403,7 @@ class WeatherDialog(P5FluidPanel):
             lat=float(city.get("lat", 0.0)),
             lon=float(city.get("lon", 0.0)),
             region=str(city.get("region") or ""),
+            adm4=str(city.get("adm4") or ""),
         )
         if entry is None:
             if len(before_ids) >= MAX_WEATHER_LOCATIONS:
@@ -11432,21 +11484,24 @@ class WeatherDialog(P5FluidPanel):
         cur_loc = next((l for l in locs if str(l["id"]) == self._selected_id), locs[0])
         is_prim = bool(cur_loc.get("primary"))
         self._hero_city_lbl.setText(f"{'★ ' if is_prim else ''}{cur_loc['name']}")
-        reg_txt = str(cur_loc.get("region") or f"{cur_loc['lat']:.2f}, {cur_loc['lon']:.2f}")
-        self._hero_region_lbl.setText(reg_txt)
+        reg_txt = str(cur_loc.get("region") or f"{cur_loc['lat']:.4f}, {cur_loc['lon']:.4f}")
         self._prim_btn.setVisible(not is_prim)
         self._del_loc_btn.setEnabled(len(locs) > 1)
 
         wx = self._forecasts.get(self._selected_id)
         if wx is None:
+            self._source_pill.hide()
+            self._hero_region_lbl.setText(reg_txt)
             self._hero_temp_lbl.setText("—°C")
             self._hero_cond_lbl.setText(self._last_error or "Memuat prakiraan cuaca...")
-            self._hero_meta_lbl.setText("Sumber: Open-Meteo (gratis, tanpa API key)")
+            self._hero_meta_lbl.setText("Sumber: Hybrid BMKG (Indonesia) + Open-Meteo (global, gratis)")
             self._umbrella_pill.hide()
             self._morgana_tip_lbl.setText("Klik REFRESH untuk mengambil data cuaca terbaru!")
             _clear_layout(self._hourly_row)
             _clear_layout(self._daily_lay)
         else:
+            self._style_source_pill(wx.source)
+            self._hero_region_lbl.setText(f"📍 {wx.bmkg_area}" if wx.bmkg_area else reg_txt)
             t_cur = f"{wx.current_temp}°C" if wx.current_temp is not None else "—°C"
             self._hero_temp_lbl.setText(t_cur)
             self._hero_cond_lbl.setText(f"{wx.current_icon}  {wx.current_desc}")
@@ -11457,27 +11512,48 @@ class WeatherDialog(P5FluidPanel):
                 meta_bits.append(f"Hari ini {wx.today_min}–{wx.today_max}°C")
             if wx.today_rain_prob is not None:
                 meta_bits.append(f"Peluang hujan {wx.today_rain_prob}%")
+            if wx.precip_mm is not None and wx.precip_mm > 0:
+                meta_bits.append(f"Curah hujan {wx.precip_mm:.1f} mm")
             if wx.humidity is not None:
                 meta_bits.append(f"Kelembapan {wx.humidity}%")
+            if wx.cloud_cover is not None:
+                meta_bits.append(f"Awan {wx.cloud_cover}%")
             if wx.wind_kmh is not None:
-                meta_bits.append(f"Angin {wx.wind_kmh} km/j")
+                wd = f" {wx.wind_dir}" if wx.wind_dir else ""
+                meta_bits.append(f"Angin {wx.wind_kmh} km/j{wd}")
             self._hero_meta_lbl.setText("  ·  ".join(meta_bits) or "—")
             self._umbrella_pill.setVisible(wx.needs_umbrella)
             self._morgana_tip_lbl.setText(f"Morgana: {morgana_weather_remark(wx)}")
 
-            # Hourly 3-hour slots
+            # Hourly per-1-hour slots (up to 8 slots, horizontal scroll when needed)
             _clear_layout(self._hourly_row)
-            for slot in wx.hourly[:6]:
+            for slot in wx.hourly[:8]:
                 tile = _make_card("subcard")
+                tile.setMinimumWidth(_sc(59, sc, 49))
                 tl = QVBoxLayout(tile)
-                tl.setContentsMargins(_sc(6, sc, 4), _sc(6, sc, 4), _sc(6, sc, 4), _sc(6, sc, 4))
-                tl.setSpacing(2)
-                for txt, css in (
+                tl.setContentsMargins(_sc(5, sc, 4), _sc(5, sc, 4), _sc(5, sc, 4), _sc(5, sc, 4))
+                tl.setSpacing(1)
+                if slot.rain_prob is not None:
+                    rain_txt = f"💧{slot.rain_prob}%"
+                    rain_color = "#FF7882" if slot.rain_prob >= 50 else "#7F8AA6"
+                elif slot.precip_mm is not None:
+                    rain_txt = f"🌧{slot.precip_mm:.1f}mm"
+                    rain_color = "#78D6FF" if slot.precip_mm >= 0.2 else "#7F8AA6"
+                else:
+                    rain_txt = "—"
+                    rain_color = "#7F8AA6"
+                rows_spec: list[tuple[str, str]] = [
                     (slot.time_label, f'color: #9292A4; font-family: "Barlow Condensed", sans-serif; font-size: {_sc(11, sc, 9)}px; font-weight: 800;'),
-                    (slot.icon, f'font-size: {_sc(17, sc, 13)}px;'),
+                    (slot.icon, f'font-size: {_sc(16, sc, 13)}px;'),
                     (f"{slot.temp}°C" if slot.temp is not None else "—", f'color: #FFFFFF; font-family: "Barlow Condensed", sans-serif; font-size: {_sc(13, sc, 10)}px; font-weight: 800;'),
-                    (f"💧{slot.rain_prob}%" if slot.rain_prob is not None else "", f'color: {"#FF7882" if (slot.rain_prob or 0) >= 50 else "#7F8AA6"}; font-size: {_sc(10, sc, 8)}px; font-weight: bold;'),
-                ):
+                    (rain_txt, f'color: {rain_color}; font-size: {_sc(10, sc, 8)}px; font-weight: bold;'),
+                ]
+                if slot.rain_prob is not None and slot.precip_mm is not None and slot.precip_mm >= 0.2:
+                    rows_spec.append((
+                        f"{slot.precip_mm:.1f}mm",
+                        f'color: #78D6FF; font-family: "Barlow Condensed", sans-serif; font-size: {_sc(9, sc, 8)}px; font-weight: 800;',
+                    ))
+                for txt, css in rows_spec:
                     lb = QLabel(txt)
                     lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
                     lb.setStyleSheet(css)
@@ -11499,12 +11575,20 @@ class WeatherDialog(P5FluidPanel):
                 clbl = QLabel(f"{day.icon}  {day.desc}")
                 clbl.setStyleSheet(f'color: #D2D2E2; font-size: {_sc(12, sc, 10)}px;')
                 r.addWidget(clbl, 1)
+                mm_part = f" · {day.precip_mm:.1f}mm" if (day.precip_mm is not None and day.precip_mm >= 0.5) else ""
                 if day.rain_prob is not None:
-                    need = day.rain_prob >= 50
-                    rlbl = QLabel(f"☔ {day.rain_prob}%" if need else f"💧 {day.rain_prob}%")
+                    need = day.rain_prob >= 50 or (day.precip_mm is not None and day.precip_mm >= 2.0)
+                    rlbl = QLabel((f"☔ {day.rain_prob}%" if need else f"💧 {day.rain_prob}%") + mm_part)
                     rlbl.setStyleSheet(
                         f'color: {"#FF7882" if need else "#9292A4"}; '
                         f'font-family: "Barlow Condensed", sans-serif; '
+                        f'font-size: {_sc(11, sc, 9)}px; font-weight: 800;'
+                    )
+                    r.addWidget(rlbl)
+                elif mm_part:
+                    rlbl = QLabel(f"🌧 {day.precip_mm:.1f}mm")
+                    rlbl.setStyleSheet(
+                        f'color: #78D6FF; font-family: "Barlow Condensed", sans-serif; '
                         f'font-size: {_sc(11, sc, 9)}px; font-weight: 800;'
                     )
                     r.addWidget(rlbl)

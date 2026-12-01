@@ -1949,11 +1949,15 @@ Map<String, dynamic> normalizeSyncItem(String storeKey, Map<String, dynamic> ite
   } else if (storeKey == 'notes') {
     if (copy['tags'] is! List) copy['tags'] = <String>[];
   } else if (storeKey == 'weather_locations') {
+    copy['name'] = (copy['name'] ?? '').toString().trim();
+    copy['region'] = (copy['region'] ?? '').toString().trim();
     final lat = copy['lat'] is num ? (copy['lat'] as num).toDouble() : double.tryParse('${copy['lat']}');
     final lon = copy['lon'] is num ? (copy['lon'] as num).toDouble() : double.tryParse('${copy['lon']}');
     if (lat != null && !lat.isNaN) copy['lat'] = double.parse(lat.toStringAsFixed(4));
     if (lon != null && !lon.isNaN) copy['lon'] = double.parse(lon.toStringAsFixed(4));
     copy['primary'] = copy['primary'] == true;
+    final rawAdm4 = (copy['adm4'] ?? '').toString().trim();
+    copy['adm4'] = rawAdm4.length > 20 ? rawAdm4.substring(0, 20) : rawAdm4;
   }
   return copy;
 }

@@ -1730,17 +1730,18 @@ MAX_WEATHER_LOCATIONS = 10
 DEFAULT_WEATHER_LOCATION: dict = {
     "id": "loc_yogyakarta",
     "name": "Yogyakarta",
-    "region": "DI Yogyakarta, Indonesia",
+    "region": "Kota Yogyakarta, DI Yogyakarta, Indonesia",
     "lat": -7.7956,
     "lon": 110.3695,
+    "adm4": "34.71.04.1001",
     "primary": True,
 }
 
 
 class WeatherLocationStore(JsonListStore):
-    """Saved weather cities (`weather_locations.json`), synced 2-way via Morgana_Sync.
+    """Saved weather locations (`weather_locations.json`), synced 2-way via Morgana_Sync.
 
-    Schema: {"id", "name", "region", "lat", "lon", "primary", "created", "updated"}.
+    Schema: {"id", "name", "region", "lat", "lon", "adm4", "primary", "created", "updated"}.
     """
 
     def __init__(self, path: Path) -> None:
@@ -1763,6 +1764,7 @@ class WeatherLocationStore(JsonListStore):
             out["lon"] = round(float(out.get("lon", 0.0)), 4)
         except (TypeError, ValueError):
             out["lat"], out["lon"] = 0.0, 0.0
+        out["adm4"] = str(out.get("adm4") or "").strip()[:20]
         out["primary"] = bool(out.get("primary", False))
         return out
 
@@ -1776,7 +1778,7 @@ class WeatherLocationStore(JsonListStore):
         return items[0] if items else None
 
     def add_location(self, name: str, lat: float, lon: float,
-                     region: str = "", primary: bool = False) -> dict | None:
+                     region: str = "", primary: bool = False, adm4: str = "") -> dict | None:
         clean_name = (name or "").strip()[:64]
         if not clean_name:
             return None
@@ -1787,16 +1789,25 @@ class WeatherLocationStore(JsonListStore):
             return None
         if not (-90.0 <= rlat <= 90.0 and -180.0 <= rlon <= 180.0):
             return None
-        # Deduplicate near-identical coordinates or exact same name+region
+        # Deduplicate near-identical coordinates (~400m so nearby subdistricts like Gejayan & Pogung stay distinct)
         clean_reg = (region or "").strip()[:96]
+        clean_adm4 = str(adm4 or "").strip()[:20]
         for existing in self._items:
-            if (abs(float(existing.get("lat", 0)) - rlat) < 0.02
-                    and abs(float(existing.get("lon", 0)) - rlon) < 0.02):
+            if (abs(float(existing.get("lat", 0)) - rlat) < 0.004
+                    and abs(float(existing.get("lon", 0)) - rlon) < 0.004):
+                if clean_adm4 and not existing.get("adm4"):
+                    existing["adm4"] = clean_adm4
+                    existing["updated"] = now_iso()
+                    self.save()
                 if primary and not existing.get("primary"):
                     self.set_primary(str(existing["id"]))
                 return dict(existing)
             if (str(existing.get("name") or "").lower() == clean_name.lower()
                     and str(existing.get("region") or "").lower() == clean_reg.lower()):
+                if clean_adm4 and not existing.get("adm4"):
+                    existing["adm4"] = clean_adm4
+                    existing["updated"] = now_iso()
+                    self.save()
                 if primary and not existing.get("primary"):
                     self.set_primary(str(existing["id"]))
                 return dict(existing)
@@ -1816,6 +1827,7 @@ class WeatherLocationStore(JsonListStore):
             "region": clean_reg,
             "lat": rlat,
             "lon": rlon,
+            "adm4": clean_adm4,
             "primary": make_primary,
             "created": stamp,
             "updated": stamp,
@@ -1823,6 +1835,16 @@ class WeatherLocationStore(JsonListStore):
         self._items.append(entry)
         self.save()
         return dict(entry)
+
+    def set_adm4(self, loc_id: str, adm4: str, *, emit: bool = False) -> bool:
+        clean = str(adm4 or "").strip()[:20]
+        target = self.get(loc_id)
+        if target is None or not clean or target.get("adm4") == clean:
+            return False
+        target["adm4"] = clean
+        target["updated"] = now_iso()
+        self.save(emit=emit)
+        return True
 
     def remove_location(self, loc_id: str) -> dict | None:
         target = self.get(loc_id)

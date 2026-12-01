@@ -822,19 +822,30 @@ void main() {
   });
 
   group('Multi-Location Weather & Create Google Sheets Tab', () {
-    test('WeatherService parses batched Open-Meteo forecasts, geocoding, cache & umbrella remarks', () async {
+    test('WeatherService supports Hybrid BMKG + Open-Meteo, Nominatim hierarchical/coords search, wilayah.id adm4 & 0.004 dedup', () async {
       expect(wmoInfo(0), ('Cerah', '☀️'));
+      expect(wmoInfo(60), ('Hujan ringan', '🌧️'));
       expect(wmoInfo(61), ('Hujan ringan', '🌧️'));
       expect(wmoInfo(95), ('Badai petir', '⛈️'));
+      expect(wmoInfo(97), ('Hujan petir', '⛈️'));
+      expect(isRainyWmo(60), isTrue);
       expect(isRainyWmo(63), isTrue);
+      expect(isRainyWmo(97), isTrue);
       expect(isRainyWmo(0), isFalse);
+      expect(validAdm4('34.04.07.2003'), '34.04.07.2003');
+      expect(validAdm4('invalid'), '');
+      expect(isIndonesiaCoord(-7.7542, 110.3971), isTrue);
+      expect(isIndonesiaCoord(35.6762, 139.6503), isFalse);
+      for (final preset in kIndonesiaCityPresets) {
+        expect(validAdm4(preset['adm4']), isNotEmpty, reason: 'Preset ${preset['name']} missing valid adm4');
+      }
 
       expect(parseQuickCommand('cuaca').tab, 'weather');
       expect(parseQuickCommand('weather').tab, 'weather');
       expect(parseQuickCommand('buka cuaca').tab, 'weather');
       expect(parseQuickCommand('open weather').tab, 'weather');
 
-      Map<String, dynamic> sampleCity(double temp, int code, int rain) => {
+      Map<String, dynamic> sampleCity(double temp, int code, int rain, double precip) => {
             'current': {
               'time': '2026-12-01T09:00',
               'temperature_2m': temp,
@@ -842,6 +853,8 @@ void main() {
               'relative_humidity_2m': 80,
               'weather_code': code,
               'wind_speed_10m': 11,
+              'cloud_cover': 75,
+              'precipitation': precip,
             },
             'hourly': {
               'time': [
@@ -850,6 +863,7 @@ void main() {
               ],
               'temperature_2m': [for (var h = 0; h < 36; h++) 26 + (h % 5)],
               'precipitation_probability': [for (var h = 0; h < 36; h++) rain],
+              'precipitation': [for (var h = 0; h < 36; h++) precip],
               'weather_code': [for (var h = 0; h < 36; h++) code],
             },
             'daily': {
@@ -858,22 +872,130 @@ void main() {
               'temperature_2m_min': [23, 24, 22, 23, 22],
               'temperature_2m_max': [31, 32, 33, 30, 29],
               'precipitation_probability_max': [rain, 20, 10, 65, 90],
+              'precipitation_sum': [6.2, 0.5, 0.0, 3.1, 11.4],
             },
           };
 
+      final sampleBmkg = {
+        'lokasi': {'desa': 'Condongcatur', 'kecamatan': 'Depok', 'kotkab': 'Kab. Sleman'},
+        'data': [
+          {
+            'lokasi': {'desa': 'Condongcatur', 'kecamatan': 'Depok', 'kotkab': 'Kab. Sleman'},
+            'cuaca': [
+              [
+                {
+                  'local_datetime': '2026-12-01 07:00:00',
+                  't': 26,
+                  'hu': 88,
+                  'ws': 14.0,
+                  'wd': 'SW',
+                  'tcc': 90,
+                  'tp': 2.4,
+                  'weather': 63,
+                  'weather_desc': 'Hujan Sedang',
+                },
+              ],
+              [
+                {
+                  'local_datetime': '2026-12-02 09:00:00',
+                  't': 29,
+                  'hu': 74,
+                  'ws': 9.0,
+                  'wd': 'W',
+                  'tcc': 55,
+                  'tp': 0.0,
+                  'weather': 3,
+                  'weather_desc': 'Berawan',
+                },
+              ],
+            ],
+          }
+        ],
+      };
+
       var forecastCalls = 0;
+      var failOpenMeteo = false;
       final mockHttp = MockClient((req) async {
         final url = req.url.toString();
         if (url.contains('api.open-meteo.com/v1/forecast')) {
           forecastCalls++;
-          return http.Response(jsonEncode([sampleCity(33, 0, 10), sampleCity(28, 61, 80)]), 200);
+          if (failOpenMeteo) return http.Response('Offline', 503);
+          return http.Response(jsonEncode([sampleCity(18, 0, 10, 0.0), sampleCity(28, 61, 80, 1.5)]), 200);
+        }
+        if (url.contains('nominatim.openstreetmap.org/reverse')) {
+          return http.Response(
+            jsonEncode({
+              'display_name': 'Gejayan, Condongcatur, Depok, Sleman, Daerah Istimewa Yogyakarta, Indonesia',
+              'address': {
+                'hamlet': 'Gejayan',
+                'village': 'Condongcatur',
+                'county': 'Sleman',
+                'state': 'Daerah Istimewa Yogyakarta',
+                'country_code': 'id',
+                'country': 'Indonesia',
+              },
+            }),
+            200,
+          );
+        }
+        if (url.contains('nominatim.openstreetmap.org/search')) {
+          return http.Response(
+            jsonEncode([
+              {
+                'name': 'Gejayan',
+                'lat': '-7.7542',
+                'lon': '110.3971',
+                'display_name': 'Gejayan, Condongcatur, Depok, Sleman, Daerah Istimewa Yogyakarta, Indonesia',
+                'address': {
+                  'hamlet': 'Gejayan',
+                  'village': 'Condongcatur',
+                  'municipality': 'Depok',
+                  'county': 'Sleman',
+                  'state': 'Daerah Istimewa Yogyakarta',
+                  'country': 'Indonesia',
+                },
+              }
+            ]),
+            200,
+          );
+        }
+        if (url.endsWith('/provinces.json')) {
+          return http.Response(jsonEncode({'data': [{'code': '34', 'name': 'Daerah Istimewa Yogyakarta'}]}), 200);
+        }
+        if (url.endsWith('/regencies/34.json')) {
+          return http.Response(jsonEncode({'data': [{'code': '34.04', 'name': 'Kabupaten Sleman'}]}), 200);
+        }
+        if (url.endsWith('/districts/34.04.json')) {
+          return http.Response(jsonEncode({'data': [{'code': '34.04.07', 'name': 'Depok'}, {'code': '34.04.13', 'name': 'Sleman'}]}), 200);
+        }
+        if (url.endsWith('/villages/34.04.07.json')) {
+          return http.Response(jsonEncode({'data': [{'code': '34.04.07.2003', 'name': 'Condongcatur'}]}), 200);
+        }
+        if (url.contains('api.bmkg.go.id/publik/prakiraan-cuaca')) {
+          return http.Response(jsonEncode(sampleBmkg), 200);
         }
         if (url.contains('geocoding-api.open-meteo.com')) {
           return http.Response(
             jsonEncode({
               'results': [
-                {'name': 'Bandung', 'admin1': 'Jawa Barat', 'country': 'Indonesia', 'latitude': -6.9175, 'longitude': 107.6191},
-                {'name': 'Bandung', 'admin1': 'Jawa Barat', 'country': 'Indonesia', 'latitude': -6.9175, 'longitude': 107.6191},
+                {
+                  'name': 'Gejayan',
+                  'admin3': 'Depok',
+                  'admin2': 'Kabupaten Sleman',
+                  'admin1': 'DI Yogyakarta',
+                  'country': 'Indonesia',
+                  'latitude': -7.7542,
+                  'longitude': 110.3971,
+                },
+                {
+                  'name': 'Gejayan',
+                  'admin3': 'Sentolo',
+                  'admin2': 'Kabupaten Kulon Progo',
+                  'admin1': 'DI Yogyakarta',
+                  'country': 'Indonesia',
+                  'latitude': -7.8482,
+                  'longitude': 110.2205,
+                },
               ],
             }),
             200,
@@ -884,26 +1006,60 @@ void main() {
 
       final svc = WeatherService(client: mockHttp);
       final locs = [
-        {'id': 'loc_jkt', 'name': 'Jakarta', 'region': 'DKI Jakarta', 'lat': -6.2088, 'lon': 106.8456, 'primary': false},
-        {'id': 'loc_yogyakarta', 'name': 'Yogyakarta', 'region': 'DI Yogyakarta', 'lat': -7.7956, 'lon': 110.3695, 'primary': true},
+        {'id': 'loc_tokyo', 'name': 'Tokyo', 'region': 'Japan', 'lat': 35.6762, 'lon': 139.6503, 'primary': false},
+        {'id': 'loc_gej', 'name': 'Gejayan', 'region': 'Depok, Sleman', 'lat': -7.7542, 'lon': 110.3971, 'primary': true},
       ];
       final res = await svc.fetchForecasts(locs);
       expect(res.ok, isTrue);
-      expect(forecastCalls, 1, reason: 'All locations must be fetched in ONE batched request');
+      expect(forecastCalls, 1, reason: 'All locations must be fetched in ONE batched Open-Meteo call');
       expect(res.items.length, 2);
-      expect(res.items.first.name, 'Yogyakarta');
-      expect(res.items.first.needsUmbrella, isTrue);
-      expect(res.items.first.hourly.length, 6);
-      expect(res.items.first.daily.length, 5);
-      expect(formatBriefingWeatherLine(res.items.first), contains('bawa payung'));
-      expect(morganaWeatherRemark(res.items.first).toLowerCase(), contains('payung'));
+      expect(res.resolvedAdm4s['loc_gej'], '34.04.07.2003');
+      expect(res.resolvedAdm4s.containsKey('loc_tokyo'), isFalse);
 
-      final sr = await svc.searchLocations('Bandung');
-      expect(sr.ok, isTrue);
-      expect(sr.results.length, 1);
-      expect(sr.results.first['region'], 'Jawa Barat, Indonesia');
+      final gej = res.items.first;
+      expect(gej.name, 'Gejayan');
+      expect(gej.source, 'BMKG + Open-Meteo');
+      expect(gej.adm4, '34.04.07.2003');
+      expect(gej.bmkgArea, 'Condongcatur, Depok, Kab. Sleman');
+      expect(gej.windDir, 'SW');
+      expect(gej.cloudCover, 90);
+      expect(gej.precipMm, 2.4);
+      expect(gej.needsUmbrella, isTrue);
+      expect(gej.hourly.length, 8);
+      expect(gej.hourly[0].timeLabel, '09:00');
+      expect(gej.hourly[1].timeLabel, '10:00');
+      expect(gej.daily.length, 5);
+      expect(formatBriefingWeatherLine(gej), contains('bawa payung'));
+      expect(morganaWeatherRemark(gej).toLowerCase(), contains('payung'));
 
-      // Cache round-trip + WeatherLocationStore CRUD + settings migration
+      final tokyo = res.items.last;
+      expect(tokyo.source, 'Open-Meteo');
+      expect(tokyo.bmkgArea, isEmpty);
+
+      // Standalone BMKG fallback when Open-Meteo returns 503
+      failOpenMeteo = true;
+      final bmOnly = await svc.fetchForecasts([
+        {'id': 'loc_gej', 'name': 'Gejayan', 'region': 'Sleman', 'lat': -7.7542, 'lon': 110.3971, 'adm4': '34.04.07.2003', 'primary': true},
+      ]);
+      expect(bmOnly.ok, isTrue);
+      expect(bmOnly.items.first.source, 'BMKG');
+      expect(bmOnly.items.first.needsUmbrella, isTrue);
+      failOpenMeteo = false;
+
+      // Hierarchical search ("Gejayan, Sleman, DIY") + raw coordinates search
+      final srHier = await svc.searchLocations('Gejayan, Sleman, DIY');
+      expect(srHier.ok, isTrue);
+      expect(srHier.results.length, 2);
+      expect(srHier.results.first['region'], contains('Depok'));
+      expect(srHier.results.last['region'], contains('Kabupaten Kulon Progo'));
+
+      final srCoord = await svc.searchLocations('-7.7542, 110.3971');
+      expect(srCoord.ok, isTrue);
+      expect(srCoord.results.length, 1);
+      expect(srCoord.results.first['name'], 'Gejayan');
+      expect(srCoord.results.first['adm4'], '34.04.07.2003');
+
+      // Cache round-trip + WeatherLocationStore adm4 + 0.004 subdistrict dedup + settings migration
       final tmp = Directory.systemTemp.createTempSync('morgana_wx_test_');
       try {
         final cacheFile = File('${tmp.path}/weather_cache.json');
@@ -911,22 +1067,48 @@ void main() {
         final cached = await WeatherService.loadCache(cacheFile);
         expect(cached, isNotNull);
         expect(cached!.fromCache, isTrue);
-        expect(cached.items.length, 2);
+        expect(cached.items.first.source, 'BMKG + Open-Meteo');
+        expect(cached.items.first.adm4, '34.04.07.2003');
 
         final store = WeatherLocationStore(File('${tmp.path}/weather_locations.json'));
         await store.load();
         expect(store.all().length, 1);
         expect(store.primary['id'], 'loc_yogyakarta');
-        final (jkt, err1) = await store.addLocation(name: 'Jakarta', region: 'DKI Jakarta', lat: -6.2088, lon: 106.8456);
-        expect(err1, isEmpty);
-        expect(jkt, isNotNull);
-        await store.setPrimary(jkt!['id'].toString());
-        expect(store.primary['name'], 'Jakarta');
-        final (removed, err2) = await store.removeLocation(jkt['id'].toString());
+        expect(store.primary['adm4'], '34.71.04.1001');
+
+        // Subdistricts in Sleman stay distinct (0.004 deg dedup)
+        final (gLoc, errG) = await store.addLocation(name: 'Gejayan', region: 'Depok, Sleman', lat: -7.7542, lon: 110.3971);
+        final (pLoc, errP) = await store.addLocation(name: 'Pogung', region: 'Mlati, Sleman', lat: -7.7615, lon: 110.3740);
+        expect(errG, isEmpty);
+        expect(errP, isEmpty);
+        expect(gLoc, isNotNull);
+        expect(pLoc, isNotNull);
+        expect(store.all().length, 3);
+
+        // Persist lazily-resolved adm4 code
+        expect(await store.setAdm4(gLoc!['id'].toString(), '34.04.07.2003', emit: false), isTrue);
+        final storeReload = WeatherLocationStore(File('${tmp.path}/weather_locations.json'));
+        await storeReload.load();
+        expect(storeReload.all().firstWhere((e) => e['id'] == gLoc['id'])['adm4'], '34.04.07.2003');
+
+        await store.setPrimary(gLoc['id'].toString());
+        expect(store.primary['name'], 'Gejayan');
+        final (removed, err2) = await store.removeLocation(gLoc['id'].toString());
         expect(err2, isEmpty);
         expect(removed, isNotNull);
-        expect(store.tombstones().containsKey(jkt['id'].toString()), isTrue);
+        expect(store.tombstones().containsKey(gLoc['id'].toString()), isTrue);
         expect(store.primary['id'], 'loc_yogyakarta');
+
+        // Sync normalization preserves adm4
+        final normItem = normalizeSyncItem('weather_locations', {
+          'id': 'loc_gej',
+          'name': 'Gejayan',
+          'lat': -7.75421,
+          'lon': 110.39714,
+          'adm4': '34.04.07.2003',
+          'primary': false,
+        });
+        expect(normItem['adm4'], '34.04.07.2003');
 
         // Legacy settings migration adds 'weather' to enabled_tabs once
         final legFile = File('${tmp.path}/legacy_wx_settings.json');

@@ -1491,9 +1491,10 @@ class WeatherLocationStore {
   static const int maxLocations = 10;
   static const Map<String, dynamic> defaultCity = {
     'name': 'Yogyakarta',
-    'region': 'DI Yogyakarta, Indonesia',
+    'region': 'Kota Yogyakarta, DI Yogyakarta, Indonesia',
     'lat': -7.7956,
     'lon': 110.3695,
+    'adm4': '34.71.04.1001',
   };
 
   final File file;
@@ -1509,14 +1510,15 @@ class WeatherLocationStore {
     final lon = raw['lon'] is num ? (raw['lon'] as num).toDouble() : double.tryParse('${raw['lon']}');
     if (name.isEmpty || lat == null || lon == null || lat.isNaN || lon.isNaN) return null;
     final ts = (raw['created'] ?? nowIso()).toString();
+    final rawReg = (raw['region'] ?? '').toString().trim();
+    final rawAdm4 = (raw['adm4'] ?? '').toString().trim();
     return {
       'id': (raw['id'] ?? _newId(10)).toString(),
       'name': name.length > 60 ? name.substring(0, 60) : name,
-      'region': (raw['region'] ?? '').toString().trim().length > 80
-          ? (raw['region'] ?? '').toString().trim().substring(0, 80)
-          : (raw['region'] ?? '').toString().trim(),
+      'region': rawReg.length > 100 ? rawReg.substring(0, 100) : rawReg,
       'lat': double.parse(lat.toStringAsFixed(4)),
       'lon': double.parse(lon.toStringAsFixed(4)),
+      'adm4': rawAdm4.length > 20 ? rawAdm4.substring(0, 20) : rawAdm4,
       'primary': raw['primary'] == true,
       'created': ts,
       'updated_at': (raw['updated_at'] ?? ts).toString(),
@@ -1532,6 +1534,7 @@ class WeatherLocationStore {
         'region': defaultCity['region'],
         'lat': defaultCity['lat'],
         'lon': defaultCity['lon'],
+        'adm4': defaultCity['adm4'],
         'primary': true,
         'created': ts,
         'updated_at': ts,
@@ -1621,16 +1624,19 @@ class WeatherLocationStore {
     String region = '',
     required double lat,
     required double lon,
+    String adm4 = '',
     bool makePrimary = false,
   }) async {
     final cleanName = name.trim();
     if (cleanName.isEmpty) return (null, 'Location name cannot be empty.');
     final rLat = double.parse(lat.toStringAsFixed(4));
     final rLon = double.parse(lon.toStringAsFixed(4));
+    final cleanAdm4 = adm4.trim();
     for (final existing in _items) {
       final eLat = (existing['lat'] as num).toDouble();
       final eLon = (existing['lon'] as num).toDouble();
-      if ((eLat - rLat).abs() < 0.03 && (eLon - rLon).abs() < 0.03) {
+      // Tight ~400m dedup so nearby subdistricts (e.g. Gejayan vs Pogung vs Sleman) stay distinct
+      if ((eLat - rLat).abs() < 0.004 && (eLon - rLon).abs() < 0.004) {
         return (null, "'${existing['name']}' is already saved.");
       }
       if ((existing['name'] ?? '').toString().trim().toLowerCase() == cleanName.toLowerCase() &&
@@ -1650,12 +1656,14 @@ class WeatherLocationStore {
         }
       }
     }
+    final cleanReg = region.trim();
     final entry = <String, dynamic>{
       'id': 'loc_${_newId(10)}',
       'name': cleanName.length > 60 ? cleanName.substring(0, 60) : cleanName,
-      'region': region.trim().length > 80 ? region.trim().substring(0, 80) : region.trim(),
+      'region': cleanReg.length > 100 ? cleanReg.substring(0, 100) : cleanReg,
       'lat': rLat,
       'lon': rLon,
+      'adm4': cleanAdm4.length > 20 ? cleanAdm4.substring(0, 20) : cleanAdm4,
       'primary': makePrimary || _items.isEmpty,
       'created': ts,
       'updated_at': ts,
@@ -1663,6 +1671,23 @@ class WeatherLocationStore {
     _items.add(entry);
     await save();
     return (Map<String, dynamic>.from(entry), '');
+  }
+
+  /// Persist a lazily-resolved BMKG `adm4` code for an existing saved location.
+  Future<bool> setAdm4(String id, String adm4, {bool emit = false}) async {
+    final clean = adm4.trim();
+    if (clean.isEmpty) return false;
+    final clipped = clean.length > 20 ? clean.substring(0, 20) : clean;
+    for (final it in _items) {
+      if (it['id'] == id) {
+        if ((it['adm4'] ?? '').toString() == clipped) return false;
+        it['adm4'] = clipped;
+        it['updated_at'] = nowIso();
+        await save(emit: emit);
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<bool> setPrimary(String id) async {

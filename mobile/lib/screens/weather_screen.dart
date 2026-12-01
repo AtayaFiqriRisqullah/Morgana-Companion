@@ -35,7 +35,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
     final q = _searchCtrl.text.trim();
     if (q.length < 2) {
       setState(() {
-        _searchError = 'Ketik minimal 2 huruf nama kota.';
+        _searchError = 'Ketik minimal 2 huruf nama desa/kecamatan/kota.';
         _searchResults = const [];
       });
       return;
@@ -50,7 +50,9 @@ class _WeatherScreenState extends State<WeatherScreen> {
       _searching = false;
       if (res.ok) {
         _searchResults = res.results;
-        if (res.results.isEmpty) _searchError = "Kota '$q' tidak ditemukan.";
+        if (res.results.isEmpty) {
+          _searchError = "Lokasi '$q' tidak ditemukan. Coba format 'Desa, Kecamatan, Kab/Kota'.";
+        }
       } else {
         _searchResults = const [];
         _searchError = res.error;
@@ -63,12 +65,14 @@ class _WeatherScreenState extends State<WeatherScreen> {
     final lon = (city['lon'] as num?)?.toDouble();
     final name = (city['name'] ?? '').toString();
     final region = (city['region'] ?? '').toString();
+    final adm4 = (city['adm4'] ?? '').toString();
     if (lat == null || lon == null || name.isEmpty) return;
     final (added, err) = await widget.app.addWeatherLocation(
       name: name,
       region: region,
       lat: lat,
       lon: lon,
+      adm4: adm4,
     );
     if (!mounted) return;
     if (added != null) {
@@ -127,7 +131,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
       badgeBg = const Color(0xFF3A1218);
       badgeFg = P5Colors.redFg;
     } else {
-      badgeText = 'READY';
+      badgeText = 'HYBRID';
       badgeBg = const Color(0xFF222634);
       badgeFg = P5Colors.muted;
     }
@@ -251,7 +255,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Tekan tombol refresh untuk memuat cuaca dari Open-Meteo (gratis, tanpa API key).',
+                        'Tekan tombol refresh untuk memuat cuaca Hybrid BMKG (Indonesia) + Open-Meteo (gratis, tanpa API key).',
                         textAlign: TextAlign.center,
                         style: P5Text.body(12, color: P5Colors.muted),
                       ),
@@ -326,7 +330,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
               ),
               const SizedBox(width: 8),
               Text(
-                '${savedLocs.length}/$kMaxWeatherLocations KOTA',
+                '${savedLocs.length}/$kMaxWeatherLocations LOKASI',
                 style: P5Text.display(10.5, color: P5Colors.muted),
               ),
             ],
@@ -337,9 +341,9 @@ class _WeatherScreenState extends State<WeatherScreen> {
               Expanded(
                 child: TextField(
                   controller: _searchCtrl,
-                  style: P5Text.body(13.5, color: P5Colors.white),
+                  style: P5Text.body(13, color: P5Colors.white),
                   decoration: const InputDecoration(
-                    hintText: 'Cari kota (mis. Tokyo, Bandung, Bali)...',
+                    hintText: 'Cari desa/kecamatan/kota (mis. Gejayan, Sleman, DIY)...',
                     isDense: true,
                     prefixIcon: Icon(Icons.search, color: P5Colors.gold, size: 18),
                   ),
@@ -362,7 +366,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
           ],
           if (_searchResults.isNotEmpty) ...[
             const SizedBox(height: 8),
-            for (final r in _searchResults.take(5))
+            for (final r in _searchResults.take(6))
               Container(
                 margin: const EdgeInsets.only(bottom: 5),
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -386,7 +390,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
                           if ((r['region'] ?? '').toString().isNotEmpty)
                             Text(
                               r['region'].toString(),
-                              maxLines: 1,
+                              maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: P5Text.body(11, color: P5Colors.muted),
                             ),
@@ -406,7 +410,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
               ),
           ],
           const SizedBox(height: 8),
-          Text('PRESET CEPAT INDONESIA', style: P5Text.display(10.5, color: P5Colors.muted)),
+          Text('PRESET CEPAT INDONESIA (RESMI BMKG)', style: P5Text.display(10.5, color: P5Colors.muted)),
           const SizedBox(height: 6),
           Wrap(
             spacing: 6,
@@ -433,6 +437,35 @@ class _WeatherScreenState extends State<WeatherScreen> {
     );
   }
 
+  Widget _sourceBadge(String source) {
+    final up = (source.isEmpty ? 'Open-Meteo' : source).toUpperCase();
+    final Color bg;
+    final Color fg;
+    final Color border;
+    if (up.contains('BMKG') && up.contains('OPEN-METEO')) {
+      bg = const Color(0xFF102F22);
+      fg = P5Colors.mint;
+      border = const Color(0xFF26704B);
+    } else if (up.contains('BMKG')) {
+      bg = const Color(0xFF332910);
+      fg = P5Colors.gold;
+      border = const Color(0xFF6E5818);
+    } else {
+      bg = const Color(0xFF1F2433);
+      fg = P5Colors.muted;
+      border = P5Colors.border;
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: border),
+      ),
+      child: Text(up, style: P5Text.display(9.5, color: fg)),
+    );
+  }
+
   Widget _buildHeroCard(
     MorganaAppState app,
     LocationWeather w,
@@ -442,7 +475,25 @@ class _WeatherScreenState extends State<WeatherScreen> {
     final isPrimary = w.primary || loc['primary'] == true;
     final tempDisplay = w.currentTemp != null ? '${w.currentTemp}°C' : '--°C';
     final rangeDisplay = (w.todayMin != null && w.todayMax != null) ? '${w.todayMin}–${w.todayMax}°C' : '--';
-    final rainDisplay = w.todayRainProb != null ? '${w.todayRainProb}%' : '--';
+    final rainDisplay = w.todayRainProb != null
+        ? '${w.todayRainProb}%'
+        : (w.precipMm != null ? '${w.precipMm!.toStringAsFixed(1)} mm' : '--');
+    final subArea = w.bmkgArea.isNotEmpty ? '📍 ${w.bmkgArea}' : w.region;
+    final windVal = w.windKmh != null
+        ? '${w.windKmh} km/j${w.windDir.isNotEmpty ? ' ${w.windDir}' : ''}'
+        : '--';
+
+    final String umbrellaMsg;
+    if (w.todayRainProb != null) {
+      final mmExtra = (w.precipMm != null && w.precipMm! >= 0.5)
+          ? ' · ${w.precipMm!.toStringAsFixed(1)} mm'
+          : '';
+      umbrellaMsg = 'Peluang hujan tinggi (${w.todayRainProb}%$mmExtra) — jangan lupa bawa payung!';
+    } else if (w.precipMm != null && w.precipMm! >= 0.5) {
+      umbrellaMsg = 'Curah hujan terdeteksi (${w.precipMm!.toStringAsFixed(1)} mm) — jangan lupa bawa payung!';
+    } else {
+      umbrellaMsg = 'Potensi hujan (${w.currentDesc}) — jangan lupa bawa payung!';
+    }
 
     return P5Card(
       topColor: w.needsUmbrella ? const Color(0xFF172238) : const Color(0xFF281218),
@@ -480,13 +531,22 @@ class _WeatherScreenState extends State<WeatherScreen> {
                         ),
                       ],
                     ),
-                    if (w.region.isNotEmpty)
-                      Text(
-                        w.region,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: P5Text.body(11.5, color: P5Colors.muted),
-                      ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        _sourceBadge(w.source),
+                        if (subArea.isNotEmpty)
+                          Text(
+                            subArea,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: P5Text.body(11.5, color: P5Colors.muted),
+                          ),
+                      ],
+                    ),
                   ],
                 ),
               ),
@@ -558,8 +618,11 @@ class _WeatherScreenState extends State<WeatherScreen> {
             children: [
               _metricChip('TERASA', w.feelsLike != null ? '${w.feelsLike}°C' : '--'),
               _metricChip('LEMBAP', w.humidity != null ? '${w.humidity}%' : '--'),
-              _metricChip('ANGIN', w.windKmh != null ? '${w.windKmh} km/j' : '--'),
+              _metricChip('ANGIN', windVal),
               _metricChip('HUJAN', rainDisplay, highlight: w.needsUmbrella),
+              if (w.precipMm != null && w.precipMm! > 0)
+                _metricChip('CURAH', '${w.precipMm!.toStringAsFixed(1)} mm', highlight: w.precipMm! >= 0.5),
+              if (w.cloudCover != null) _metricChip('AWAN', '${w.cloudCover}%'),
             ],
           ),
           if (w.needsUmbrella) ...[
@@ -577,7 +640,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      'Peluang hujan tinggi (${w.todayRainProb ?? 50}%) — jangan lupa bawa payung!',
+                      umbrellaMsg,
                       style: P5Text.body(12, color: P5Colors.white, bold: true),
                     ),
                   ),
@@ -628,22 +691,24 @@ class _WeatherScreenState extends State<WeatherScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('PRAKIRAAN PER 3 JAM', style: P5Text.display(12.5, color: P5Colors.gold)),
+          Text('PRAKIRAAN PER JAM', style: P5Text.display(12.5, color: P5Colors.gold)),
           const SizedBox(height: 8),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
-                for (final slot in w.hourly)
+                for (final slot in w.hourly.take(8))
                   Container(
                     width: 72,
                     margin: const EdgeInsets.only(right: 7),
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 8),
                     decoration: BoxDecoration(
                       color: P5Colors.surface,
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(
-                        color: (slot.rainProb ?? 0) >= 50 ? const Color(0xFF4CA8FF) : P5Colors.border,
+                        color: (slot.rainProb ?? 0) >= 50 || (slot.precipMm ?? 0) >= 0.5
+                            ? const Color(0xFF4CA8FF)
+                            : P5Colors.border,
                       ),
                     ),
                     child: Column(
@@ -656,10 +721,21 @@ class _WeatherScreenState extends State<WeatherScreen> {
                           slot.temp != null ? '${slot.temp}°' : '--',
                           style: P5Text.display(13, color: P5Colors.white),
                         ),
-                        Text(
-                          slot.rainProb != null ? '💧${slot.rainProb}%' : '',
-                          style: P5Text.body(10.5, color: const Color(0xFF7BC4FF)),
-                        ),
+                        if (slot.rainProb != null)
+                          Text(
+                            '💧${slot.rainProb}%',
+                            style: P5Text.body(10.5, color: const Color(0xFF7BC4FF)),
+                          )
+                        else if (slot.precipMm != null)
+                          Text(
+                            '🌧${slot.precipMm!.toStringAsFixed(1)}mm',
+                            style: P5Text.body(10, color: const Color(0xFF7BC4FF)),
+                          ),
+                        if (slot.rainProb != null && slot.precipMm != null && slot.precipMm! >= 0.2)
+                          Text(
+                            '${slot.precipMm!.toStringAsFixed(1)}mm',
+                            style: P5Text.display(9.5, color: const Color(0xFF78D6FF)),
+                          ),
                       ],
                     ),
                   ),
@@ -704,11 +780,19 @@ class _WeatherScreenState extends State<WeatherScreen> {
                 if (w.daily[i].rainProb != null) ...[
                   const SizedBox(width: 6),
                   Text(
-                    '💧${w.daily[i].rainProb}%',
+                    '💧${w.daily[i].rainProb}%${(w.daily[i].precipMm ?? 0) >= 0.5 ? ' · ${w.daily[i].precipMm!.toStringAsFixed(1)}mm' : ''}',
                     style: P5Text.display(
-                      11,
-                      color: (w.daily[i].rainProb ?? 0) >= 50 ? const Color(0xFF7BC4FF) : P5Colors.dim,
+                      10.5,
+                      color: (w.daily[i].rainProb ?? 0) >= 50 || (w.daily[i].precipMm ?? 0) >= 2.0
+                          ? const Color(0xFF7BC4FF)
+                          : P5Colors.dim,
                     ),
+                  ),
+                ] else if ((w.daily[i].precipMm ?? 0) >= 0.5) ...[
+                  const SizedBox(width: 6),
+                  Text(
+                    '🌧${w.daily[i].precipMm!.toStringAsFixed(1)}mm',
+                    style: P5Text.display(10.5, color: const Color(0xFF78D6FF)),
                   ),
                 ],
                 const SizedBox(width: 8),

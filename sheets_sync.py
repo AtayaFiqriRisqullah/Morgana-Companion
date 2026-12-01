@@ -1990,6 +1990,7 @@ def normalize_sync_item(store_key: str, item: dict) -> dict:
         except (TypeError, ValueError):
             copy["lat"], copy["lon"] = 0.0, 0.0
         copy["primary"] = bool(copy.get("primary", False))
+        copy["adm4"] = str(copy.get("adm4") or "").strip()[:20]
     return copy
 
 

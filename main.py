@@ -6090,7 +6090,7 @@ class PetController(QObject):
                 elif action != "create_tab":
                     self.finance_dialog.request_sheet_refresh(silent=True)
 
-    # -- WEATHER: Multi-Location Forecast (Open-Meteo, bot-wa WMO) ------------
+    # -- WEATHER: Multi-Location Hybrid Forecast (BMKG + Open-Meteo) ----------
     def _refresh_weather(self) -> None:
         locs = self.weather_locations.all()
         if not locs:
@@ -6106,6 +6106,9 @@ class PetController(QObject):
 
     def _on_weather_fetch_done(self, res: WeatherFetchResult) -> None:
         self._weather_latest = res
+        if res.ok and res.resolved_adm4s:
+            for lid, code in res.resolved_adm4s.items():
+                self.weather_locations.set_adm4(lid, code, emit=False)
         if self.weather_dialog is not None:
             self.weather_dialog.apply_weather_result(res)
         self._sync_briefing_view()

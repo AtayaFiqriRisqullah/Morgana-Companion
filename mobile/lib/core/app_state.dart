@@ -668,6 +668,11 @@ class MorganaAppState extends ChangeNotifier {
     final res = await weatherService.fetchForecasts(locs);
     weatherBusy = false;
     if (res.ok) {
+      if (res.resolvedAdm4s.isNotEmpty) {
+        for (final entry in res.resolvedAdm4s.entries) {
+          await weatherLocations.setAdm4(entry.key, entry.value, emit: false);
+        }
+      }
       weatherData = res;
       weatherError = '';
       _lastWeatherFetch = DateTime.now();
@@ -704,6 +709,7 @@ class MorganaAppState extends ChangeNotifier {
     String region = '',
     required double lat,
     required double lon,
+    String adm4 = '',
     bool makePrimary = false,
   }) async {
     final (added, err) = await weatherLocations.addLocation(
@@ -711,6 +717,7 @@ class MorganaAppState extends ChangeNotifier {
       region: region,
       lat: lat,
       lon: lon,
+      adm4: adm4,
       makePrimary: makePrimary,
     );
     if (added == null) return (null, err);
