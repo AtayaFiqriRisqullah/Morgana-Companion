@@ -1724,6 +1724,135 @@ class FinanceStore:
 
 
 # ---------------------------------------------------------------------------
+# Weather Locations (`weather_locations.json`) — multi-city forecast selector
+# ---------------------------------------------------------------------------
+MAX_WEATHER_LOCATIONS = 10
+DEFAULT_WEATHER_LOCATION: dict = {
+    "id": "loc_yogyakarta",
+    "name": "Yogyakarta",
+    "region": "DI Yogyakarta, Indonesia",
+    "lat": -7.7956,
+    "lon": 110.3695,
+    "primary": True,
+}
+
+
+class WeatherLocationStore(JsonListStore):
+    """Saved weather cities (`weather_locations.json`), synced 2-way via Morgana_Sync.
+
+    Schema: {"id", "name", "region", "lat", "lon", "primary", "created", "updated"}.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._file_existed = Path(path).is_file()
+        super().__init__(path)
+        if not self._file_existed and not self._items and not self._tombstones:
+            stamp = now_iso()
+            first = dict(DEFAULT_WEATHER_LOCATION)
+            first["created"] = stamp
+            first["updated"] = stamp
+            self._items.append(first)
+            self.save(emit=False)
+
+    def _normalize_loaded_item(self, item: dict) -> dict:
+        out = dict(item)
+        out["name"] = str(out.get("name") or "").strip()
+        out["region"] = str(out.get("region") or "").strip()
+        try:
+            out["lat"] = round(float(out.get("lat", 0.0)), 4)
+            out["lon"] = round(float(out.get("lon", 0.0)), 4)
+        except (TypeError, ValueError):
+            out["lat"], out["lon"] = 0.0, 0.0
+        out["primary"] = bool(out.get("primary", False))
+        return out
+
+    def all(self) -> list[dict]:
+        items = [dict(i) for i in self._items]
+        items.sort(key=lambda x: (0 if x.get("primary") else 1, str(x.get("created") or "")))
+        return items
+
+    def primary(self) -> dict | None:
+        items = self.all()
+        return items[0] if items else None
+
+    def add_location(self, name: str, lat: float, lon: float,
+                     region: str = "", primary: bool = False) -> dict | None:
+        clean_name = (name or "").strip()[:64]
+        if not clean_name:
+            return None
+        try:
+            rlat = round(float(lat), 4)
+            rlon = round(float(lon), 4)
+        except (TypeError, ValueError):
+            return None
+        if not (-90.0 <= rlat <= 90.0 and -180.0 <= rlon <= 180.0):
+            return None
+        # Deduplicate near-identical coordinates or exact same name+region
+        clean_reg = (region or "").strip()[:96]
+        for existing in self._items:
+            if (abs(float(existing.get("lat", 0)) - rlat) < 0.02
+                    and abs(float(existing.get("lon", 0)) - rlon) < 0.02):
+                if primary and not existing.get("primary"):
+                    self.set_primary(str(existing["id"]))
+                return dict(existing)
+            if (str(existing.get("name") or "").lower() == clean_name.lower()
+                    and str(existing.get("region") or "").lower() == clean_reg.lower()):
+                if primary and not existing.get("primary"):
+                    self.set_primary(str(existing["id"]))
+                return dict(existing)
+        if len(self._items) >= MAX_WEATHER_LOCATIONS:
+            return None
+        stamp = now_iso()
+        make_primary = bool(primary or not self._items)
+        if make_primary:
+            for it in self._items:
+                if it.get("primary"):
+                    it["primary"] = False
+                    it["updated"] = stamp
+        loc_id = f"loc_{uuid.uuid4().hex[:10]}"
+        entry = {
+            "id": loc_id,
+            "name": clean_name,
+            "region": clean_reg,
+            "lat": rlat,
+            "lon": rlon,
+            "primary": make_primary,
+            "created": stamp,
+            "updated": stamp,
+        }
+        self._items.append(entry)
+        self.save()
+        return dict(entry)
+
+    def remove_location(self, loc_id: str) -> dict | None:
+        target = self.get(loc_id)
+        if target is None or not self.delete(loc_id):
+            return None
+        removed = dict(target)
+        if removed.get("primary") and self._items:
+            self._items[0]["primary"] = True
+            self._items[0]["updated"] = now_iso()
+            self.save()
+        return removed
+
+    def set_primary(self, loc_id: str) -> bool:
+        target = self.get(loc_id)
+        if target is None:
+            return False
+        stamp = now_iso()
+        changed = False
+        for it in self._items:
+            want = (it.get("id") == loc_id)
+            if bool(it.get("primary")) != want:
+                it["primary"] = want
+                it["updated"] = stamp
+                changed = True
+        if changed:
+            self.save()
+        return True
+
+
+# ---------------------------------------------------------------------------
 # Pengaturan (settings.json)
 # ---------------------------------------------------------------------------
 RADIAL_TABS: tuple[tuple[str, str], ...] = (
@@ -1734,11 +1863,13 @@ RADIAL_TABS: tuple[tuple[str, str], ...] = (
     ("talk",    "Talk (Choice Chat)"),
     ("stats",   "Social Stats"),
     ("finance", "Finance (Money & Budget)"),
+    ("weather", "Weather (Multi-City Forecast)"),
     ("system",  "System Menu"),
 )
 RADIAL_TAB_KEYS: tuple[str, ...] = tuple(k for k, _ in RADIAL_TABS)
 _LEGACY_6_TABS = frozenset({"events", "tasks", "timer", "notes", "stats", "system"})
 _LEGACY_7_TABS = frozenset({"events", "tasks", "timer", "notes", "talk", "stats", "system"})
+_LEGACY_8_TABS = frozenset({"events", "tasks", "timer", "notes", "talk", "stats", "finance", "system"})
 
 QUICK_HOTKEY_PRESETS: tuple[str, ...] = (
     "Ctrl+Shift+M",
@@ -1796,6 +1927,7 @@ SETTINGS_DEFAULTS = {
     "last_briefing_date": "",           # YYYY-MM-DD of last auto-delivered Daily Briefing
     "last_wrapup_date": "",             # YYYY-MM-DD of last auto-delivered Evening Wrap-up
     "finance_tab_migrated": True,       # Tracks one-time upgrade from legacy 7-tab radial defaults
+    "weather_tab_migrated": True,       # Tracks one-time upgrade adding Weather tab to radial defaults
     "enabled_tabs": list(RADIAL_TAB_KEYS),  # Active tabs shown in Morgana's radial menu
 }
 _INT_RANGES = {
@@ -1831,6 +1963,7 @@ _BOOL_KEYS = (
     "finance_sheets_migrated",
     "companion_sheets_migrated",
     "finance_tab_migrated",
+    "weather_tab_migrated",
 )
 _STR_KEYS = (
     "ai_endpoint",
@@ -1915,8 +2048,16 @@ class SettingsStore:
         if "finance_tab_migrated" not in raw and isinstance(patch.get("enabled_tabs"), list):
             if set(str(x).lower() for x in patch["enabled_tabs"]) == _LEGACY_7_TABS:
                 patch["enabled_tabs"] = list(RADIAL_TAB_KEYS)
-        # Upgrade existing Google Sheets users (who already connected Monthly Budget) to Finance Sheets sync once
         migrated_sheets = False
+        if "weather_tab_migrated" not in raw:
+            if isinstance(patch.get("enabled_tabs"), list):
+                cur_tabs = [str(x).lower() for x in patch["enabled_tabs"]]
+                if "weather" not in cur_tabs:
+                    cur_tabs.append("weather")
+                    patch["enabled_tabs"] = cur_tabs
+                    migrated_sheets = True
+            patch["weather_tab_migrated"] = True
+        # Upgrade existing Google Sheets users (who already connected Monthly Budget) to Finance Sheets sync once
         if "finance_sheets_migrated" not in raw:
             if bool(raw.get("sheets_sync_enabled")) and str(raw.get("sheets_sync_id") or "").strip():
                 patch["finance_sheets_enabled"] = True

@@ -398,6 +398,167 @@ class _FinanceScreenState extends State<FinanceScreen> {
     }
   }
 
+  void _openCreateTabSheet() {
+    final app = widget.app;
+    if (!app.settings.sheetsCredentialsReady) {
+      app.notify('Configure Sheet ID & kunci-google.json in Settings first.', tone: P5ToastTone.warn);
+      return;
+    }
+    var kind = 'monthly';
+    var chosenMonth = app.financeMonth;
+    var carryOver = true;
+    final customCtrl = TextEditingController();
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: P5Colors.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        side: BorderSide(color: P5Colors.gold, width: 1.6),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(14, 14, 14, 16 + bottomInset),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                            decoration: BoxDecoration(color: P5Colors.gold, borderRadius: BorderRadius.circular(4)),
+                            child: Text(
+                              'BUAT TAB GOOGLE SHEETS',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: P5Text.display(11.5, color: P5Colors.black),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton(
+                          icon: const Icon(Icons.close, color: P5Colors.muted, size: 18),
+                          onPressed: () => Navigator.pop(ctx),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: P5Button(
+                            label: 'MONTHLY BUDGET',
+                            active: kind == 'monthly',
+                            activeVariant: P5BtnVariant.primary,
+                            height: 34,
+                            fontSize: 11,
+                            onTap: () => setModalState(() => kind = 'monthly'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: P5Button(
+                            label: 'CUSTOM TAB',
+                            active: kind == 'custom',
+                            activeVariant: P5BtnVariant.gold,
+                            height: 34,
+                            fontSize: 11,
+                            onTap: () => setModalState(() => kind = 'custom'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    if (kind == 'monthly') ...[
+                      Text(
+                        'Duplikat format & rumus dari bulan sebelumnya (atau buat template bot-wa baru), bersihkan transaksi lama, lalu siap dipakai!',
+                        style: P5Text.body(12, color: P5Colors.muted),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (var m = 1; m <= 12; m++)
+                            P5Button(
+                              label: kFinanceMonthTabs[m - 1].substring(0, 3).toUpperCase(),
+                              active: chosenMonth == m,
+                              activeVariant: P5BtnVariant.gold,
+                              height: 30,
+                              fontSize: 10.5,
+                              onTap: () => setModalState(() => chosenMonth = m),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          'Bawa sisa saldo Tunai/BNI/Mandiri dari bulan lalu',
+                          style: P5Text.body(12.5, color: P5Colors.white, bold: true),
+                        ),
+                        value: carryOver,
+                        onChanged: (v) => setModalState(() => carryOver = v),
+                      ),
+                    ] else ...[
+                      Text(
+                        'Buat tab worksheet kosong baru di spreadsheet yang terhubung (mis. Tabungan, Wishlist, Proyek).',
+                        style: P5Text.body(12, color: P5Colors.muted),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: customCtrl,
+                        style: P5Text.body(14, color: P5Colors.white),
+                        decoration: const InputDecoration(
+                          labelText: 'Nama Tab Baru',
+                          hintText: 'mis. Tabungan, Target 2027, Project...',
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    const SizedBox(height: 6),
+                    P5Button(
+                      label: kind == 'monthly'
+                          ? "+ BUAT TAB '${monthTabName(chosenMonth).toUpperCase()}'"
+                          : '+ BUAT CUSTOM TAB',
+                      variant: P5BtnVariant.mint,
+                      height: 40,
+                      fontSize: 12,
+                      expand: true,
+                      onTap: () async {
+                        final customName = customCtrl.text.trim();
+                        if (kind == 'custom' && sanitizeSheetTabName(customName).isEmpty) {
+                          app.notify('Masukkan nama tab yang valid.', tone: P5ToastTone.warn);
+                          return;
+                        }
+                        Navigator.pop(ctx);
+                        await app.createFinanceSheetTab(
+                          year: app.financeYear,
+                          month: chosenMonth,
+                          tabName: kind == 'custom' ? customName : monthTabName(chosenMonth),
+                          kind: kind,
+                          carryOver: carryOver,
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    ).whenComplete(() => customCtrl.dispose());
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = widget.app;
@@ -405,6 +566,7 @@ class _FinanceScreenState extends State<FinanceScreen> {
     final bal = data.balances;
     final summ = data.summary;
     final sheetWaiting = app.isSheetMode && app.sheetData == null;
+    final tabMissing = app.isSheetMode && app.sheetMissingTab && !app.sheetBusy;
 
     final (badgeTxt, badgeBg, badgeFg, actionTxt, actionVar) = _sheetBadgeSpec(app);
 
@@ -423,6 +585,16 @@ class _FinanceScreenState extends State<FinanceScreen> {
               ),
               child: Text(badgeTxt, style: P5Text.display(10, color: badgeFg)),
             ),
+            if (app.isSheetMode) ...[
+              const SizedBox(width: 5),
+              P5Button(
+                label: '+ TAB',
+                variant: P5BtnVariant.gold,
+                height: 28,
+                fontSize: 10,
+                onTap: app.sheetBusy ? null : _openCreateTabSheet,
+              ),
+            ],
             const SizedBox(width: 5),
             P5Button(
               label: actionTxt,
@@ -478,6 +650,56 @@ class _FinanceScreenState extends State<FinanceScreen> {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(12, 6, 12, 84),
             children: [
+              // Missing-Month 1-tap CTA banner when selected month's Google Sheet tab doesn't exist yet
+              if (tabMissing) ...[
+                P5Card(
+                  topColor: const Color(0xFF2B210E),
+                  borderColor: P5Colors.gold,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        "TAB '${monthTabName(app.financeMonth).toUpperCase()}' BELUM ADA DI SHEET",
+                        style: P5Text.display(12, color: P5Colors.gold),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Buat tab bulanan otomatis (duplikat format + rumus dari bulan lalu & bawa sisa saldo) langsung dari sini.',
+                        style: P5Text.body(12, color: P5Colors.muted),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: P5Button(
+                              label: "+ BUAT '${monthTabName(app.financeMonth).toUpperCase()}'",
+                              variant: P5BtnVariant.mint,
+                              height: 34,
+                              fontSize: 11,
+                              onTap: () => app.createFinanceSheetTab(
+                                year: app.financeYear,
+                                month: app.financeMonth,
+                                tabName: monthTabName(app.financeMonth),
+                                kind: 'monthly',
+                                carryOver: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          P5Button(
+                            label: 'OPSI',
+                            variant: P5BtnVariant.gold,
+                            height: 34,
+                            fontSize: 11,
+                            onTap: _openCreateTabSheet,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
               // 4 Interactive Pulsing KPI Cards (2x2 on phone)
               Row(
                 children: [

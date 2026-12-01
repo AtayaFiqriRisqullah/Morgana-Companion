@@ -27,7 +27,7 @@ from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QKeySeque
                          QShortcut, QSyntaxHighlighter, QTextBlock, QTextBlockFormat,
                          QTextCharFormat, QTextCursor, QTextDocument, QTextFormat, QTextListFormat)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit,
-                             QDateTimeEdit, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                             QDateTimeEdit, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit,
                              QListWidget, QListWidgetItem, QMenu, QProgressBar, QPushButton,
                              QScrollArea, QSizePolicy, QSlider, QSpinBox, QStyle,
                              QStyleOptionSpinBox, QStyledItemDelegate, QTextEdit, QTimeEdit, QVBoxLayout, QWidget)
@@ -38,21 +38,26 @@ from calendar_service import CalendarResult, events_by_day, human_delta, morgana
 from lines import build_daily_briefing, build_evening_wrapup
 from motion import FrameTicker, Spring, clamp
 from particles import P5_NOTE_GOLD, P5_STAR_COLORS, Particle, draw_particle
-from sheets_sync import FinanceSheetMonthData, forbidden_bank_word, month_tab_name
+from sheets_sync import (FINANCE_MONTH_TABS, FinanceSheetMonthData, forbidden_bank_word,
+                         month_tab_name, sanitize_sheet_tab_name)
 from storage_manager import (DAILY_BLOCK_TARGET, DEFAULT_STAT_POINTS, FINANCE_CATEGORIES,
                              FINANCE_CATEGORY_SHORT, FINANCE_WALLETS, FINANCE_WARN_RATIO,
-                             QUICK_HOTKEY_PRESETS, QUICK_STAT_POINTS, RADIAL_TAB_KEYS,
-                             SETTINGS_DEFAULTS, SOCIAL_STAT_KEYS, SOCIAL_STATS, STAT_MASTERY_STEP,
-                             STAT_RANK_THRESHOLDS, TIME_BLOCKS, FinanceStore, HabitStore,
-                             LocalEventStore, NoteStore, SettingsStore, SocialStatsStore,
-                             TaskStore, default_time_block, format_rupiah, overall_confidant_level,
-                             parse_dt, parse_rupiah, stat_level, stat_level_progress,
-                             stat_pentagon_fraction, stat_rank_title)
+                             MAX_WEATHER_LOCATIONS, QUICK_HOTKEY_PRESETS, QUICK_STAT_POINTS,
+                             RADIAL_TAB_KEYS, SETTINGS_DEFAULTS, SOCIAL_STAT_KEYS, SOCIAL_STATS,
+                             STAT_MASTERY_STEP, STAT_RANK_THRESHOLDS, TIME_BLOCKS, FinanceStore,
+                             HabitStore, LocalEventStore, NoteStore, SettingsStore,
+                             SocialStatsStore, TaskStore, WeatherLocationStore, default_time_block,
+                             format_rupiah, overall_confidant_level, parse_dt, parse_rupiah,
+                             stat_level, stat_level_progress, stat_pentagon_fraction,
+                             stat_rank_title)
 from theme import (BLACK, DEEP_RED, GOLD, LIGHT_RED, P5_BG, P5_BORDER, P5_BORDER_HI,
                    P5_CARD, P5_GOLD_BG, P5_GOLD_FG, P5_HOVER, P5_MINT_BG, P5_MINT_FG, P5_MUTED,
                    P5_RED_BG, P5_RED_FG, P5_SELECTED, P5_SURFACE, P5_TEXT, RED, RED_HOVER, WHITE,
                    dialog_qss, lerp_color, load_fonts, menu_qss, p5_font, pen, star_polygon,
                    ui_font)
+from weather_service import (INDONESIA_CITY_PRESETS, LocationWeather, WeatherFetchResult,
+                             WeatherSearchResult, format_briefing_weather_line,
+                             morgana_weather_remark)
 
 ROLE_ID = Qt.ItemDataRole.UserRole.value      # item id; None = empty-state hint row
 ROLE_DONE = ROLE_ID + 1                       # bool: completed / archived
@@ -4328,10 +4333,11 @@ class SettingsDialog(P5FluidPanel):
             "talk": "Talk (Choice Chat)",
             "stats": "Social Stats",
             "finance": "Finance (Money)",
+            "weather": "Weather (Forecast)",
             "system": "System Menu",
         }
-        # Mirror radial menu layout: Left column (Events, Timer, Talk, System), Right column (Tasks, Notes, Stats, Finance)
-        left_keys = ("events", "timer", "talk", "system")
+        # Mirror radial menu layout: Left column (Events, Timer, Talk, Weather, System), Right column (Tasks, Notes, Stats, Finance)
+        left_keys = ("events", "timer", "talk", "weather", "system")
         right_keys = ("tasks", "notes", "stats", "finance")
         for r_idx in range(max(len(left_keys), len(right_keys))):
             if r_idx < len(left_keys):
@@ -7098,6 +7104,7 @@ class BriefingDialog(P5FluidPanel):
     open_events = pyqtSignal()
     open_tasks = pyqtSignal()
     open_stats = pyqtSignal()
+    open_weather = pyqtSignal()
     open_wrapup = pyqtSignal()
 
     def __init__(self, on_top: bool = True, ui_scale: float = 1.0) -> None:
@@ -7209,9 +7216,30 @@ class BriefingDialog(P5FluidPanel):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         s_body = QWidget()
+        s_body.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         s_lay = QVBoxLayout(s_body)
-        s_lay.setContentsMargins(0, 0, _sc(4, sc, 2), 0)
+        s_lay.setContentsMargins(0, 0, _sc(6, sc, 4), 0)
         s_lay.setSpacing(_sc(8, sc, 6))
+
+        # Today's Multi-Location Weather Forecast card (mirrors bot-wa morning report)
+        wx_card = _make_card()
+        wxl = QVBoxLayout(wx_card)
+        wxl.setContentsMargins(_sc(11, sc, 8), _sc(9, sc, 7), _sc(11, sc, 8), _sc(9, sc, 7))
+        wxl.setSpacing(_sc(5, sc, 4))
+        wx_hdr_row = QHBoxLayout()
+        wx_hdr = QLabel("TODAY'S WEATHER FORECAST")
+        wx_hdr.setObjectName("section")
+        wx_hdr_row.addWidget(wx_hdr)
+        wx_hdr_row.addStretch(1)
+        wx_open_btn = self._btn("WEATHER ▸", variant="soft", display=True, px=9)
+        wx_open_btn.setFixedHeight(_sc(22, sc, 18))
+        wx_open_btn.clicked.connect(lambda _c=False: self.open_weather.emit())
+        wx_hdr_row.addWidget(wx_open_btn)
+        wxl.addLayout(wx_hdr_row)
+        self._weather_lay = QVBoxLayout()
+        self._weather_lay.setSpacing(_sc(4, sc, 3))
+        wxl.addLayout(self._weather_lay)
+        s_lay.addWidget(wx_card)
 
         # Today's Agenda & Deadlines card
         ag_card = _make_card()
@@ -7360,6 +7388,65 @@ class BriefingDialog(P5FluidPanel):
             f'color: {"#FAD02C" if streak >= 1 else "#FFFFFF"}; '
             f'font-family: "Anton", "Barlow Condensed", sans-serif; font-size: {_sc(20, sc, 15)}px;'
         )
+
+        # Weather forecast rows (all selected cities, primary first)
+        _clear_layout(self._weather_lay)
+        wx_items = [w for w in (payload.get("weather_summaries") or ()) if isinstance(w, dict)]
+        if not wx_items:
+            wx_msg = str(payload.get("weather_status") or "Loading live weather forecast...")
+            w_empty = QLabel(wx_msg)
+            w_empty.setObjectName("tip")
+            w_empty.setWordWrap(True)
+            self._weather_lay.addWidget(w_empty)
+        else:
+            for w in wx_items[:6]:
+                wr = QHBoxLayout()
+                wr.setSpacing(_sc(6, sc, 4))
+                is_prim = bool(w.get("primary"))
+                icon_s = str(w.get("today_icon") or w.get("current_icon") or "🌡️")
+                name_s = str(w.get("name") or "Lokasi")
+                desc_s = str(w.get("today_desc") or w.get("current_desc") or "")
+                tmin, tmax = w.get("today_min"), w.get("today_max")
+                cur_t = w.get("current_temp")
+                rain = w.get("today_rain_prob")
+
+                city_lbl = QLabel(f"{icon_s} {'★ ' if is_prim else ''}{name_s}")
+                city_lbl.setStyleSheet(
+                    f'color: {"#FAD02C" if is_prim else "#FFFFFF"}; font-size: {_sc(12, sc, 10)}px; font-weight: bold;'
+                )
+                wr.addWidget(city_lbl)
+
+                desc_lbl = QLabel(desc_s)
+                desc_lbl.setStyleSheet(f'color: #B4B4C6; font-size: {_sc(12, sc, 10)}px;')
+                wr.addWidget(desc_lbl, 1)
+
+                if tmin is not None and tmax is not None:
+                    t_txt = f"{tmin}–{tmax}°C"
+                elif cur_t is not None:
+                    t_txt = f"{cur_t}°C"
+                else:
+                    t_txt = "—"
+                t_lbl = QLabel(t_txt)
+                t_lbl.setStyleSheet(
+                    f'color: #FFFFFF; font-family: "Barlow Condensed", sans-serif; '
+                    f'font-size: {_sc(12, sc, 10)}px; font-weight: 800;'
+                )
+                wr.addWidget(t_lbl)
+
+                if rain is not None:
+                    rain_i = int(rain)
+                    need_umb = rain_i >= 50
+                    r_lbl = QLabel(f"☔ {rain_i}%" if need_umb else f"💧 {rain_i}%")
+                    r_lbl.setStyleSheet(
+                        f'background: {"#3A1218" if need_umb else "#171722"}; '
+                        f'color: {"#FF7882" if need_umb else "#9292A4"}; '
+                        f'border: 1px solid {"#E60012" if need_umb else "#2E2E3E"}; '
+                        f'border-radius: 4px; padding: 1px {_sc(5, sc, 3)}px; '
+                        f'font-family: "Barlow Condensed", sans-serif; '
+                        f'font-size: {_sc(10, sc, 8)}px; font-weight: 800;'
+                    )
+                    wr.addWidget(r_lbl)
+                self._weather_lay.addLayout(wr)
 
         # Agenda & Deadlines rows
         _clear_layout(self._agenda_lay)
@@ -8854,6 +8941,7 @@ class FinanceDialog(P5FluidPanel):
     sheet_edit_requested = pyqtSignal(dict, dict)    # old_tx, new_payload
     sheet_delete_requested = pyqtSignal(dict)        # tx
     sheet_undo_requested = pyqtSignal(str, dict)     # undo_kind ("sheet_add"|"sheet_delete"), payload
+    sheet_create_tab_requested = pyqtSignal(dict)    # {"year","month","tab_name","kind","carry_over"}
 
     _MONTH_NAMES = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                     "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
@@ -8866,7 +8954,7 @@ class FinanceDialog(P5FluidPanel):
         sheet_mode: bool = False,
         sheet_creds_ready: bool = False,
     ) -> None:
-        super().__init__("FINANCE", QSize(890, 680), on_top=on_top, ui_scale=ui_scale)
+        super().__init__("FINANCE", QSize(890, 710), on_top=on_top, ui_scale=ui_scale)
         sc = self._ui_scale
         self.store = store
         today = date.today()
@@ -8885,11 +8973,13 @@ class FinanceDialog(P5FluidPanel):
         self._sheet_mode = bool(sheet_mode)
         self._sheet_creds_ready = bool(sheet_creds_ready)
         self._sheet_busy = False
+        self._sheet_missing_tab = False
         self._sheet_data: FinanceSheetMonthData | None = None
         self._sheet_cache: dict[tuple[int, int], FinanceSheetMonthData] = {}
         self._sheet_tx_by_id: dict[str, dict] = {}
         self._sheet_error = ""
         self._sheet_silent_refresh = False
+        self._create_tab_kind = "monthly"
         self._active_shortcut_name = ""
         self._budget_inputs: dict[str, QLineEdit] = {}
         self._budget_bars: dict[str, tuple[QLabel, QLabel, QProgressBar]] = {}
@@ -8905,6 +8995,13 @@ class FinanceDialog(P5FluidPanel):
         self._sheet_action_btn.setFixedHeight(_sc(26, sc, 22))
         self._sheet_action_btn.clicked.connect(self._on_sheet_action_clicked)
         self.header_bar.addWidget(self._sheet_action_btn)
+
+        self._new_tab_btn = self._btn("+ TAB", variant="gold", display=True, px=9)
+        self._new_tab_btn.setFixedHeight(_sc(26, sc, 22))
+        self._new_tab_btn.setToolTip("Create a new Monthly Budget or custom tab in Google Sheets")
+        self._new_tab_btn.clicked.connect(self._toggle_create_tab_bar)
+        self._new_tab_btn.setVisible(self._sheet_mode)
+        self.header_bar.addWidget(self._new_tab_btn)
 
         prev_m = self._btn("◀", variant="soft", display=True, px=11)
         prev_m.setFixedSize(_sc(28, sc, 22), _sc(26, sc, 22))
@@ -8939,6 +9036,78 @@ class FinanceDialog(P5FluidPanel):
         set_btn.clicked.connect(lambda _c=False: self.open_settings.emit())
         self.header_bar.addWidget(set_btn)
         self._add_close_button()
+
+        # -- Inline Missing-Month Tab Banner (1-click Create Monthly Budget tab) --
+        self._missing_tab_bar = _make_card("subcard")
+        self._missing_tab_bar.setStyleSheet(
+            "QFrame#subcard { background: #26141A; border: 1.4px solid #E60012; border-radius: 8px; }"
+        )
+        mt_lay = QHBoxLayout(self._missing_tab_bar)
+        mt_lay.setContentsMargins(_sc(10, sc, 7), _sc(5, sc, 4), _sc(10, sc, 7), _sc(5, sc, 4))
+        mt_lay.setSpacing(_sc(8, sc, 5))
+        self._missing_tab_lbl = QLabel("Tab bulan ini belum ada di Google Sheets.")
+        self._missing_tab_lbl.setWordWrap(True)
+        self._missing_tab_lbl.setStyleSheet(f"color: #FFFFFF; font-size: {_sc(12, sc, 10)}px; font-weight: bold;")
+        mt_lay.addWidget(self._missing_tab_lbl, 1)
+        self._missing_carry_chk = P5CheckBox("Bawa saldo lalu", scale=max(0.8, sc * 0.9))
+        self._missing_carry_chk.setChecked(True)
+        self._missing_carry_chk.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        mt_lay.addWidget(self._missing_carry_chk)
+        self._missing_create_btn = self._btn("+ BUAT TAB", variant="primary", display=True, px=10)
+        self._missing_create_btn.setFixedHeight(_sc(26, sc, 22))
+        self._missing_create_btn.clicked.connect(self._create_current_missing_tab)
+        mt_lay.addWidget(self._missing_create_btn)
+        self._missing_tab_bar.hide()
+        self.body.addWidget(self._missing_tab_bar)
+
+        # -- Collapsible Inline Create-Tab Creator Bar (Monthly Budget or Custom Tab) --
+        self._create_tab_bar = _make_card("subcard")
+        self._create_tab_bar.setStyleSheet(
+            "QFrame#subcard { background: #1A1710; border: 1.4px solid #FAD02C; border-radius: 8px; }"
+        )
+        ct_lay = QHBoxLayout(self._create_tab_bar)
+        ct_lay.setContentsMargins(_sc(10, sc, 7), _sc(5, sc, 4), _sc(10, sc, 7), _sc(5, sc, 4))
+        ct_lay.setSpacing(_sc(6, sc, 4))
+
+        self._ct_mode_month = self._btn("BULAN", variant="gold", display=True, px=9)
+        self._ct_mode_month.setFixedHeight(_sc(26, sc, 22))
+        self._ct_mode_month.clicked.connect(lambda _c=False: self._set_create_tab_kind("monthly"))
+        ct_lay.addWidget(self._ct_mode_month)
+
+        self._ct_mode_custom = self._btn("CUSTOM", variant="soft", display=True, px=9)
+        self._ct_mode_custom.setFixedHeight(_sc(26, sc, 22))
+        self._ct_mode_custom.clicked.connect(lambda _c=False: self._set_create_tab_kind("custom"))
+        ct_lay.addWidget(self._ct_mode_custom)
+
+        self._ct_month_combo = P5ComboBox()
+        for m_idx, m_name in enumerate(FINANCE_MONTH_TABS, start=1):
+            self._ct_month_combo.addItem(m_name, m_idx)
+        self._ct_month_combo.setFixedHeight(_sc(26, sc, 22))
+        self._ct_month_combo.setMinimumWidth(_sc(120, sc, 96))
+        ct_lay.addWidget(self._ct_month_combo)
+
+        self._ct_custom_input = QLineEdit()
+        self._ct_custom_input.setPlaceholderText("Nama tab baru (mis. Tabungan, Wishlist...)")
+        self._ct_custom_input.setFixedHeight(_sc(26, sc, 22))
+        self._ct_custom_input.returnPressed.connect(self._submit_create_tab)
+        self._ct_custom_input.hide()
+        ct_lay.addWidget(self._ct_custom_input, 1)
+
+        self._ct_carry_chk = P5CheckBox("Bawa saldo bulan lalu", scale=max(0.8, sc * 0.9))
+        self._ct_carry_chk.setChecked(True)
+        ct_lay.addWidget(self._ct_carry_chk, 1)
+
+        self._ct_submit_btn = self._btn("BUAT TAB", variant="primary", display=True, px=10)
+        self._ct_submit_btn.setFixedHeight(_sc(26, sc, 22))
+        self._ct_submit_btn.clicked.connect(self._submit_create_tab)
+        ct_lay.addWidget(self._ct_submit_btn)
+
+        ct_close = self._btn("✕", variant="ghost", display=True, px=10)
+        ct_close.setFixedSize(_sc(24, sc, 20), _sc(24, sc, 20))
+        ct_close.clicked.connect(self._toggle_create_tab_bar)
+        ct_lay.addWidget(ct_close)
+        self._create_tab_bar.hide()
+        self.body.addWidget(self._create_tab_bar)
 
         # -- Top Interactive KPI Summary Strip (clickable filters + update pulse) ---
         kpi_row = QHBoxLayout()
@@ -9506,8 +9675,93 @@ class FinanceDialog(P5FluidPanel):
         self._sheet_creds_ready = bool(ready)
         self._update_sheet_badge()
 
+    def _sync_missing_tab_banner(self) -> None:
+        show = bool(self._sheet_mode and self._sheet_missing_tab and not self._create_tab_bar.isVisible())
+        if show:
+            tab_nm = month_tab_name(self._view_month)
+            self._missing_tab_lbl.setText(f"Tab '{tab_nm}' belum ada di Google Sheets.")
+            self._missing_create_btn.setText(f"+ BUAT TAB '{tab_nm.upper()}'")
+            self._missing_create_btn.setEnabled(not self._sheet_busy)
+            self._missing_tab_bar.show()
+        else:
+            self._missing_tab_bar.hide()
+
+    def _toggle_create_tab_bar(self) -> None:
+        if not self._sheet_mode:
+            self.notify("Aktifkan Google Sheets Finance di Settings terlebih dulu.", tone="warn")
+            return
+        if self._create_tab_bar.isVisible():
+            self._create_tab_bar.hide()
+            self._sync_missing_tab_banner()
+            return
+        idx = self._ct_month_combo.findData(self._view_month)
+        if idx >= 0:
+            self._ct_month_combo.setCurrentIndex(idx)
+        self._set_create_tab_kind("monthly")
+        self._missing_tab_bar.hide()
+        self._create_tab_bar.show()
+
+    def _set_create_tab_kind(self, kind: str) -> None:
+        is_custom = (kind == "custom")
+        self._create_tab_kind = "custom" if is_custom else "monthly"
+        self._ct_mode_month.set_variant("soft" if is_custom else "gold")
+        self._ct_mode_custom.set_variant("gold" if is_custom else "soft")
+        self._ct_month_combo.setVisible(not is_custom)
+        self._ct_carry_chk.setVisible(not is_custom)
+        self._ct_custom_input.setVisible(is_custom)
+        if is_custom:
+            self._ct_custom_input.setFocus()
+
+    def _create_current_missing_tab(self) -> None:
+        if not self._sheet_mode or self._sheet_busy:
+            return
+        tab_nm = month_tab_name(self._view_month)
+        self.set_sheet_busy(True, f"Creating tab '{tab_nm}' in Google Sheets...")
+        self.notify(f"Membuat tab '{tab_nm}' di Google Sheets...", tone="info", ms=2000)
+        self.sheet_create_tab_requested.emit({
+            "year": self._view_year,
+            "month": self._view_month,
+            "tab_name": tab_nm,
+            "kind": "monthly",
+            "carry_over": self._missing_carry_chk.isChecked(),
+        })
+
+    def _submit_create_tab(self) -> None:
+        if not self._sheet_mode or self._sheet_busy:
+            return
+        if self._create_tab_kind == "custom":
+            clean = sanitize_sheet_tab_name(self._ct_custom_input.text())
+            if not clean:
+                self.nudge_input(self._ct_custom_input, "Masukkan nama tab yang valid!", tone="warn")
+                return
+            payload = {
+                "year": self._view_year,
+                "month": self._view_month,
+                "tab_name": clean,
+                "kind": "custom",
+                "carry_over": False,
+            }
+        else:
+            m_val = int(self._ct_month_combo.currentData() or self._view_month)
+            clean = month_tab_name(m_val)
+            payload = {
+                "year": self._view_year,
+                "month": m_val,
+                "tab_name": clean,
+                "kind": "monthly",
+                "carry_over": self._ct_carry_chk.isChecked(),
+            }
+        self.set_sheet_busy(True, f"Creating tab '{clean}' in Google Sheets...")
+        self.notify(f"Membuat tab '{clean}' di Google Sheets...", tone="info", ms=2000)
+        self.sheet_create_tab_requested.emit(payload)
+
     def set_sheet_mode(self, enabled: bool) -> None:
         want = bool(enabled)
+        self._new_tab_btn.setVisible(want)
+        if not want:
+            self._sheet_missing_tab = False
+            self._missing_tab_bar.hide()
+            self._create_tab_bar.hide()
         if want == self._sheet_mode:
             self._update_sheet_badge()
             return
@@ -9515,12 +9769,14 @@ class FinanceDialog(P5FluidPanel):
             self._cancel_edit()
         self._sheet_mode = want
         self._sheet_busy = False
+        self._sheet_missing_tab = False
         self._sheet_error = ""
         self._undo_kind = ""
         self._undo_payload = None
         cached = self._sheet_cache.get((self._view_year, self._view_month)) if want else None
         self._sheet_data = cached
         self._sheet_tx_by_id = {t["id"]: t for t in cached.transactions} if cached else {}
+        self._sync_missing_tab_banner()
         self._update_sheet_badge()
         self.refresh()
         if self._sheet_mode and self.isVisible():
@@ -9530,6 +9786,9 @@ class FinanceDialog(P5FluidPanel):
         self._sheet_busy = bool(busy)
         self._submit_btn.setEnabled(not self._sheet_busy)
         self._sheet_action_btn.setEnabled((not self._sheet_mode) or (not self._sheet_busy))
+        self._new_tab_btn.setEnabled(not self._sheet_busy)
+        self._ct_submit_btn.setEnabled(not self._sheet_busy)
+        self._missing_create_btn.setEnabled(not self._sheet_busy)
         if status_text:
             self._form_status.setText(status_text)
         self._update_sheet_badge()
@@ -9538,6 +9797,8 @@ class FinanceDialog(P5FluidPanel):
         if not self._sheet_mode:
             return
         self._sheet_error = ""
+        self._sheet_missing_tab = False
+        self._sync_missing_tab_banner()
         self._sheet_silent_refresh = bool(silent)
         if silent and self._sheet_data is not None:
             # Keep current numbers & form fully usable during background sync!
@@ -9561,9 +9822,12 @@ class FinanceDialog(P5FluidPanel):
         self._sheet_busy = False
         self._submit_btn.setEnabled(True)
         self._sheet_action_btn.setEnabled(True)
+        self._new_tab_btn.setEnabled(True)
+        self._ct_submit_btn.setEnabled(True)
         if data.ok:
             self._sheet_data = data
             self._sheet_error = ""
+            self._sheet_missing_tab = False
             self._sheet_tx_by_id = {t["id"]: t for t in data.transactions}
             if not was_silent and self.isVisible():
                 self._pulse_kpis("bal", "inc", "exp", "tod")
@@ -9574,9 +9838,11 @@ class FinanceDialog(P5FluidPanel):
             self._sheet_data = cached
             self._sheet_tx_by_id = {t["id"]: t for t in cached.transactions} if cached else {}
             self._sheet_error = data.error or "Failed to load Google Sheets."
+            self._sheet_missing_tab = bool(getattr(data, "missing_tab", False))
             self._form_status.setText(self._sheet_error)
             if self.isVisible():
-                self.notify(self._sheet_error[:72], tone="err", ms=3200)
+                self.notify(self._sheet_error[:72], tone="warn" if self._sheet_missing_tab else "err", ms=3200)
+        self._sync_missing_tab_banner()
         self._update_sheet_badge()
         self.refresh()
 
@@ -9591,6 +9857,9 @@ class FinanceDialog(P5FluidPanel):
         self._sheet_busy = False
         self._submit_btn.setEnabled(True)
         self._sheet_action_btn.setEnabled(True)
+        self._new_tab_btn.setEnabled(True)
+        self._ct_submit_btn.setEnabled(True)
+        self._missing_create_btn.setEnabled(True)
         self._update_sheet_badge()
         if not ok:
             err_msg = message or ("Google Sheets bill write failed." if action == "bill" else "Google Sheets write failed.")
@@ -9600,12 +9869,18 @@ class FinanceDialog(P5FluidPanel):
                 self._form_status.setText(err_msg)
             self.notify(err_msg[:76], tone="err", ms=3200)
             return
-        if action in ("add", "edit", "bill", "undo"):
+        if action in ("add", "edit", "bill", "undo", "create_tab"):
             play_ui("select")
         elif action == "delete":
             play_ui("close")
         self._active_shortcut_name = ""
-        if action == "edit":
+        if action == "create_tab":
+            self._sheet_missing_tab = False
+            self._missing_tab_bar.hide()
+            self._create_tab_bar.hide()
+            self._ct_custom_input.clear()
+            self._form_status.setText(message)
+        elif action == "edit":
             self._cancel_edit()
             self._form_status.setText(message)
         elif action == "add":
@@ -9812,6 +10087,8 @@ class FinanceDialog(P5FluidPanel):
             self._sheet_data = cached
             self._sheet_tx_by_id = {t["id"]: t for t in cached.transactions} if cached else {}
             self._sheet_error = ""
+            self._sheet_missing_tab = False
+            self._missing_tab_bar.hide()
             self.refresh()
             self.request_sheet_refresh(silent=bool(cached))
         else:
@@ -10698,3 +10975,572 @@ class FinanceDialog(P5FluidPanel):
                 del_s.clicked.connect(lambda _c=False, nm=entry["name"]: self._delete_shortcut(nm))
                 rl.addWidget(del_s)
                 self._sc_mgr_box.addWidget(row)
+
+
+# ---------------------------------------------------------------------------
+# WEATHER DIALOG — Persona 5 Multi-Location Forecast (Open-Meteo, bot-wa WMO)
+# ---------------------------------------------------------------------------
+class WeatherDialog(P5FluidPanel):
+    """Multi-city Persona 5 weather panel synced with Morning Briefing & Morgana_Sync."""
+
+    refresh_requested = pyqtSignal()
+    search_requested = pyqtSignal(str)
+    locations_changed = pyqtSignal()
+    open_briefing = pyqtSignal()
+
+    def __init__(
+        self,
+        store: WeatherLocationStore,
+        on_top: bool = True,
+        ui_scale: float = 1.0,
+    ) -> None:
+        super().__init__("WEATHER", QSize(640, 650), on_top=on_top, ui_scale=ui_scale)
+        sc = self._ui_scale
+        self.store = store
+        self._busy = False
+        self._search_busy = False
+        self._selected_id = ""
+        self._forecasts: dict[str, LocationWeather] = {}
+        self._last_fetched_at = ""
+        self._from_cache = False
+        self._last_error = ""
+
+        # Header controls
+        self._status_badge = QLabel("LOADING")
+        self._status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_badge.setFixedHeight(_sc(24, sc, 20))
+        self.header_bar.addWidget(self._status_badge)
+
+        self._refresh_btn = self._btn("REFRESH", variant="soft", display=True, px=9)
+        self._refresh_btn.setFixedHeight(_sc(26, sc, 22))
+        self._refresh_btn.clicked.connect(self._on_refresh_clicked)
+        self.header_bar.addWidget(self._refresh_btn)
+
+        brief_btn = self._btn("BRIEFING", variant="gold", display=True, px=9)
+        brief_btn.setFixedHeight(_sc(26, sc, 22))
+        brief_btn.setToolTip("Open Daily Briefing with weather summary")
+        brief_btn.clicked.connect(lambda _c=False: self.open_briefing.emit())
+        self.header_bar.addWidget(brief_btn)
+        self._add_close_button()
+
+        # 1) Multi-location pill bar + Add City toggle
+        loc_bar = QHBoxLayout()
+        loc_bar.setSpacing(_sc(6, sc, 4))
+        self._loc_scroll = QScrollArea()
+        self._loc_scroll.setWidgetResizable(True)
+        self._loc_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._loc_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._loc_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._loc_scroll.setFixedHeight(_sc(40, sc, 34))
+        self._loc_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        loc_inner = QWidget()
+        loc_inner.setStyleSheet("background: transparent;")
+        self._loc_pills_lay = QHBoxLayout(loc_inner)
+        self._loc_pills_lay.setContentsMargins(0, 2, 0, 2)
+        self._loc_pills_lay.setSpacing(_sc(6, sc, 4))
+        self._loc_scroll.setWidget(loc_inner)
+        loc_bar.addWidget(self._loc_scroll, 1)
+
+        self._add_city_btn = self._btn("+ LOKASI", variant="primary", display=True, px=10)
+        self._add_city_btn.setFixedHeight(_sc(30, sc, 25))
+        self._add_city_btn.clicked.connect(self._toggle_add_panel)
+        loc_bar.addWidget(self._add_city_btn)
+        self.body.addLayout(loc_bar)
+
+        # 2) Collapsible Add-Location panel (search + Indonesian quick presets)
+        self._add_card = _make_card("subcard")
+        self._add_card.setStyleSheet(
+            "QFrame#subcard { background: #141520; border: 1.4px solid #FAD02C; border-radius: 8px; }"
+        )
+        al = QVBoxLayout(self._add_card)
+        al.setContentsMargins(_sc(10, sc, 8), _sc(8, sc, 6), _sc(10, sc, 8), _sc(8, sc, 6))
+        al.setSpacing(_sc(6, sc, 4))
+
+        srch_row = QHBoxLayout()
+        srch_row.setSpacing(_sc(6, sc, 4))
+        self._search_input = QLineEdit()
+        self._search_input.setPlaceholderText("Cari kota/daerah (mis. Yogyakarta, Bandung, Tokyo)...")
+        self._search_input.setFixedHeight(_sc(28, sc, 24))
+        self._search_input.returnPressed.connect(self._on_search_clicked)
+        srch_row.addWidget(self._search_input, 1)
+
+        self._search_btn = self._btn("CARI", variant="gold", display=True, px=10)
+        self._search_btn.setFixedHeight(_sc(28, sc, 24))
+        self._search_btn.clicked.connect(self._on_search_clicked)
+        srch_row.addWidget(self._search_btn)
+
+        close_add = self._btn("✕", variant="ghost", display=True, px=10)
+        close_add.setFixedSize(_sc(26, sc, 22), _sc(26, sc, 22))
+        close_add.clicked.connect(self._add_card.hide)
+        srch_row.addWidget(close_add)
+        al.addLayout(srch_row)
+
+        self._search_status = QLabel("Pilih preset cepat atau cari nama kota (maks 10 lokasi):")
+        self._search_status.setObjectName("tip")
+        self._search_status.setWordWrap(True)
+        al.addWidget(self._search_status)
+
+        self._search_results_lay = QVBoxLayout()
+        self._search_results_lay.setSpacing(_sc(4, sc, 3))
+        al.addLayout(self._search_results_lay)
+
+        # Quick preset chips (2 rows x 5 cities)
+        preset_grid = QGridLayout()
+        preset_grid.setContentsMargins(0, 2, 0, 0)
+        preset_grid.setSpacing(_sc(5, sc, 4))
+        for idx, city in enumerate(INDONESIA_CITY_PRESETS):
+            pb = self._btn(city["name"], variant="soft", display=True, px=9)
+            pb.setFixedHeight(_sc(24, sc, 20))
+            pb.clicked.connect(lambda _c=False, c=city: self._add_city_entry(c))
+            preset_grid.addWidget(pb, idx // 5, idx % 5)
+        al.addLayout(preset_grid)
+        self._add_card.hide()
+        self.body.addWidget(self._add_card)
+
+        # 3) Main scrollable forecast body
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        s_body = QWidget()
+        s_body.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self._main_lay = QVBoxLayout(s_body)
+        self._main_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self._main_lay.setContentsMargins(0, 0, _sc(6, sc, 4), 0)
+        self._main_lay.setSpacing(_sc(9, sc, 6))
+
+        # Hero Current Weather Card
+        hero_card = _make_card()
+        hero_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        hl = QVBoxLayout(hero_card)
+        hl.setContentsMargins(_sc(14, sc, 10), _sc(11, sc, 8), _sc(14, sc, 10), _sc(11, sc, 8))
+        hl.setSpacing(_sc(6, sc, 4))
+
+        h_top = QHBoxLayout()
+        h_top.setSpacing(_sc(8, sc, 5))
+        city_col = QVBoxLayout()
+        city_col.setSpacing(2)
+        self._hero_city_lbl = QLabel("Yogyakarta")
+        self._hero_city_lbl.setMinimumHeight(_sc(28, sc, 22))
+        self._hero_city_lbl.setStyleSheet(
+            f'color: #FFFFFF; font-family: "Anton", "Barlow Condensed", sans-serif; '
+            f'font-size: {_sc(20, sc, 15)}px;'
+        )
+        city_col.addWidget(self._hero_city_lbl)
+        self._hero_region_lbl = QLabel("")
+        self._hero_region_lbl.setObjectName("tip")
+        self._hero_region_lbl.setMinimumHeight(_sc(16, sc, 13))
+        city_col.addWidget(self._hero_region_lbl)
+        h_top.addLayout(city_col, 1)
+
+        self._prim_btn = self._btn("★ UTAMA", variant="gold", display=True, px=9)
+        self._prim_btn.setFixedHeight(_sc(24, sc, 20))
+        self._prim_btn.clicked.connect(self._set_selected_primary)
+        h_top.addWidget(self._prim_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        self._del_loc_btn = self._btn("HAPUS", variant="danger", display=True, px=9, sfx_click="cancel")
+        self._del_loc_btn.setFixedHeight(_sc(24, sc, 20))
+        self._del_loc_btn.clicked.connect(self._remove_selected_location)
+        h_top.addWidget(self._del_loc_btn, 0, Qt.AlignmentFlag.AlignTop)
+        hl.addLayout(h_top)
+
+        h_mid = QHBoxLayout()
+        h_mid.setSpacing(_sc(12, sc, 8))
+        self._hero_temp_lbl = QLabel("—°C")
+        self._hero_temp_lbl.setMinimumHeight(_sc(48, sc, 36))
+        self._hero_temp_lbl.setStyleSheet(
+            f'color: #FAD02C; font-family: "Anton", "Barlow Condensed", sans-serif; '
+            f'font-size: {_sc(36, sc, 26)}px;'
+        )
+        h_mid.addWidget(self._hero_temp_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._hero_cond_lbl = QLabel("Memuat prakiraan cuaca...")
+        self._hero_cond_lbl.setMinimumHeight(_sc(22, sc, 18))
+        self._hero_cond_lbl.setStyleSheet(f'color: #FFFFFF; font-size: {_sc(15, sc, 12)}px; font-weight: bold;')
+        h_mid.addWidget(self._hero_cond_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._umbrella_pill = QLabel("☔ BAWA PAYUNG")
+        self._umbrella_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._umbrella_pill.setFixedHeight(_sc(28, sc, 24))
+        self._umbrella_pill.setStyleSheet(
+            f'background: #3A1218; color: #FF7882; border: 1.4px solid #E60012; border-radius: 6px; '
+            f'padding: 0px {_sc(10, sc, 7)}px; '
+            f'font-family: "Barlow Condensed", sans-serif; font-size: {_sc(11, sc, 9)}px; font-weight: 800;'
+        )
+        self._umbrella_pill.hide()
+        h_mid.addWidget(self._umbrella_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        hl.addLayout(h_mid)
+
+        self._hero_meta_lbl = QLabel("—")
+        self._hero_meta_lbl.setObjectName("tip")
+        self._hero_meta_lbl.setMinimumHeight(_sc(18, sc, 15))
+        self._hero_meta_lbl.setWordWrap(True)
+        hl.addWidget(self._hero_meta_lbl)
+
+        self._morgana_tip_lbl = QLabel("")
+        self._morgana_tip_lbl.setWordWrap(True)
+        self._morgana_tip_lbl.setMinimumHeight(_sc(34, sc, 28))
+        self._morgana_tip_lbl.setStyleSheet(
+            f'background: #171724; color: #E8E8F4; border-left: 3px solid #E60012; '
+            f'border-radius: 4px; padding: {_sc(6, sc, 4)}px {_sc(9, sc, 6)}px; '
+            f'font-size: {_sc(12, sc, 10)}px; font-weight: bold;'
+        )
+        hl.addWidget(self._morgana_tip_lbl)
+        self._main_lay.addWidget(hero_card)
+
+        # Hourly 3-Hour Outlook Card
+        hr_card = _make_card()
+        hr_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        hrl = QVBoxLayout(hr_card)
+        hrl.setContentsMargins(_sc(12, sc, 9), _sc(9, sc, 7), _sc(12, sc, 9), _sc(9, sc, 7))
+        hrl.setSpacing(_sc(6, sc, 4))
+        hr_hdr = QLabel("PRAKIRAAN PER 3 JAM")
+        hr_hdr.setObjectName("section")
+        hrl.addWidget(hr_hdr)
+        self._hourly_row = QHBoxLayout()
+        self._hourly_row.setSpacing(_sc(6, sc, 4))
+        hrl.addLayout(self._hourly_row)
+        self._main_lay.addWidget(hr_card)
+
+        # 5-Day Forecast Card
+        day_card = _make_card()
+        day_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        dl = QVBoxLayout(day_card)
+        dl.setContentsMargins(_sc(12, sc, 9), _sc(9, sc, 7), _sc(12, sc, 9), _sc(9, sc, 7))
+        dl.setSpacing(_sc(5, sc, 4))
+        d_hdr = QLabel("PRAKIRAAN 5 HARI")
+        d_hdr.setObjectName("section")
+        dl.addWidget(d_hdr)
+        self._daily_lay = QVBoxLayout()
+        self._daily_lay.setSpacing(_sc(4, sc, 3))
+        dl.addLayout(self._daily_lay)
+        self._main_lay.addWidget(day_card)
+
+        # All Saved Cities Overview Card (visible when 2+ locations exist)
+        self._all_card = _make_card()
+        self._all_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        acl = QVBoxLayout(self._all_card)
+        acl.setContentsMargins(_sc(12, sc, 9), _sc(9, sc, 7), _sc(12, sc, 9), _sc(9, sc, 7))
+        acl.setSpacing(_sc(5, sc, 4))
+        ac_hdr = QLabel("RINGKASAN SEMUA LOKASI (TERMASUK BRIEFING PAGI)")
+        ac_hdr.setObjectName("section")
+        acl.addWidget(ac_hdr)
+        self._all_locs_lay = QVBoxLayout()
+        self._all_locs_lay.setSpacing(_sc(4, sc, 3))
+        acl.addLayout(self._all_locs_lay)
+        self._all_card.hide()
+        self._main_lay.addWidget(self._all_card)
+        self._main_lay.addStretch(1)
+
+        scroll.setWidget(s_body)
+        self.body.addWidget(scroll, 1)
+        self._update_status_badge()
+        self.refresh()
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._refresh_btn.setEnabled(not self._busy)
+        self._update_status_badge()
+
+    def _update_status_badge(self) -> None:
+        sc = self._ui_scale
+        pad_x = _sc(8, sc, 6)
+        px = _sc(10, sc, 8)
+        base_css = (
+            f'border-radius: 4px; padding: 2px {pad_x}px; '
+            f'font-family: "Barlow Condensed", sans-serif; '
+            f'font-size: {px}px; font-weight: 800; letter-spacing: 0.6px;'
+        )
+        if self._busy:
+            self._status_badge.setText("SYNCING...")
+            self._status_badge.setStyleSheet(
+                f"background: #332910; color: #FAD02C; border: 1px solid #6E5818; {base_css}"
+            )
+        elif self._last_error and not self._forecasts:
+            self._status_badge.setText("OFFLINE")
+            self._status_badge.setStyleSheet(
+                f"background: #3A1218; color: #FF6B78; border: 1px solid #7A2330; {base_css}"
+            )
+        elif self._from_cache:
+            t = f" · {self._last_fetched_at}" if self._last_fetched_at else ""
+            self._status_badge.setText(f"CACHED{t}")
+            self._status_badge.setStyleSheet(
+                f"background: #332910; color: #FAD02C; border: 1px solid #6E5818; {base_css}"
+            )
+        elif self._last_fetched_at:
+            self._status_badge.setText(f"LIVE · {self._last_fetched_at}")
+            self._status_badge.setStyleSheet(
+                f"background: #123322; color: #5CE09A; border: 1px solid #246845; {base_css}"
+            )
+        else:
+            self._status_badge.setText("OPEN-METEO")
+            self._status_badge.setStyleSheet(
+                f"background: #222634; color: #9FA6BA; border: 1px solid #353B4E; {base_css}"
+            )
+
+    def apply_weather_result(self, res: WeatherFetchResult) -> None:
+        self._busy = False
+        self._refresh_btn.setEnabled(True)
+        if res.ok and res.items:
+            self._forecasts = {w.location_id: w for w in res.items}
+            self._last_fetched_at = res.fetched_at
+            self._from_cache = res.from_cache
+            self._last_error = res.error if res.from_cache else ""
+            if res.from_cache and res.error and self.isVisible():
+                self.notify(f"Offline — menampilkan cache ({res.fetched_at})", tone="warn", ms=2600)
+        elif not res.ok:
+            self._last_error = res.error or "Failed to load weather."
+            if self.isVisible():
+                self.notify(self._last_error[:72], tone="warn", ms=2800)
+        self._update_status_badge()
+        self.refresh()
+
+    def apply_search_result(self, res: WeatherSearchResult) -> None:
+        sc = self._ui_scale
+        self._search_busy = False
+        self._search_btn.setEnabled(True)
+        _clear_layout(self._search_results_lay)
+        if not res.ok:
+            self._search_status.setText(res.error or "Pencarian kota gagal.")
+            return
+        if not res.results:
+            self._search_status.setText("Kota tidak ditemukan. Coba nama kota/kabupaten terdekat.")
+            return
+        self._search_status.setText(f"Ditemukan {len(res.results)} lokasi — klik untuk menambahkan:")
+        for item in res.results[:6]:
+            row = QHBoxLayout()
+            row.setSpacing(_sc(6, sc, 4))
+            reg = f" — {item['region']}" if item.get("region") else ""
+            lbl = QLabel(f"{item['name']}{reg}")
+            lbl.setStyleSheet(f"color: #ECEEF5; font-size: {_sc(12, sc, 10)}px;")
+            row.addWidget(lbl, 1)
+            add_b = self._btn("+ TAMBAH", variant="mint", display=True, px=9)
+            add_b.setFixedHeight(_sc(24, sc, 20))
+            add_b.clicked.connect(lambda _c=False, c=item: self._add_city_entry(c))
+            row.addWidget(add_b)
+            self._search_results_lay.addLayout(row)
+
+    def _on_refresh_clicked(self) -> None:
+        if not self._busy:
+            self.set_busy(True)
+            self.notify("Memperbarui prakiraan cuaca...", tone="info", ms=1500)
+            self.refresh_requested.emit()
+
+    def _toggle_add_panel(self) -> None:
+        if self._add_card.isVisible():
+            self._add_card.hide()
+        else:
+            self._add_card.show()
+            self._search_input.setFocus()
+
+    def _on_search_clicked(self) -> None:
+        if self._search_busy:
+            return
+        q = self._search_input.text().strip()
+        if len(q) < 2:
+            self.nudge_input(self._search_input, "Ketik minimal 2 huruf nama kota!", tone="warn")
+            return
+        self._search_busy = True
+        self._search_btn.setEnabled(False)
+        self._search_status.setText(f"Mencari '{q}'...")
+        self.search_requested.emit(q)
+
+    def _add_city_entry(self, city: dict) -> None:
+        before_ids = {str(x["id"]) for x in self.store.all()}
+        entry = self.store.add_location(
+            name=str(city.get("name") or ""),
+            lat=float(city.get("lat", 0.0)),
+            lon=float(city.get("lon", 0.0)),
+            region=str(city.get("region") or ""),
+        )
+        if entry is None:
+            if len(before_ids) >= MAX_WEATHER_LOCATIONS:
+                self.notify(f"Maksimal {MAX_WEATHER_LOCATIONS} lokasi cuaca.", tone="warn")
+            else:
+                self.notify("Gagal menambahkan lokasi.", tone="err")
+            return
+        play_ui("select")
+        self._selected_id = str(entry["id"])
+        self._add_card.hide()
+        self._search_input.clear()
+        _clear_layout(self._search_results_lay)
+        if self._selected_id in before_ids:
+            self.notify(f"'{entry['name']}' sudah tersimpan — menampilkan lokasinya.", tone="info")
+            self.refresh()
+            return
+        self.notify(f"Lokasi '{entry['name']}' ditambahkan!", tone="ok")
+        self.locations_changed.emit()
+        self.refresh()
+
+    def _select_location(self, loc_id: str) -> None:
+        self._selected_id = loc_id
+        self.refresh()
+
+    def _set_selected_primary(self) -> None:
+        if not self._selected_id:
+            return
+        if self.store.set_primary(self._selected_id):
+            play_ui("select")
+            loc = self.store.get(self._selected_id)
+            nm = loc["name"] if loc else "Lokasi"
+            self.notify(f"'{nm}' dijadikan lokasi utama briefing pagi!", tone="gold")
+            self.locations_changed.emit()
+            self.refresh()
+
+    def _remove_selected_location(self) -> None:
+        locs = self.store.all()
+        if len(locs) <= 1:
+            self.notify("Minimal harus ada 1 lokasi cuaca aktif.", tone="warn")
+            return
+        removed = self.store.remove_location(self._selected_id)
+        if removed is not None:
+            self._forecasts.pop(self._selected_id, None)
+            self._selected_id = ""
+            self.notify(f"Lokasi '{removed['name']}' dihapus.", tone="info")
+            self.locations_changed.emit()
+            self.refresh()
+
+    def refresh(self) -> None:
+        sc = self._ui_scale
+        locs = self.store.all()
+        if not locs:
+            self._selected_id = ""
+            return
+        if not any(l["id"] == self._selected_id for l in locs):
+            self._selected_id = str(locs[0]["id"])
+
+        # Rebuild horizontal city selector pills
+        _clear_layout(self._loc_pills_lay)
+        for loc in locs:
+            lid = str(loc["id"])
+            wx = self._forecasts.get(lid)
+            t_str = f" {wx.current_temp}°" if (wx and wx.current_temp is not None) else ""
+            ico = f"{wx.current_icon} " if wx else ""
+            star = "★ " if loc.get("primary") else ""
+            selected = (lid == self._selected_id)
+            pb = self._btn(
+                f"{star}{ico}{loc['name']}{t_str}",
+                variant="primary" if selected else "soft",
+                display=True,
+                px=10,
+            )
+            pb.setFixedHeight(_sc(28, sc, 24))
+            pb.clicked.connect(lambda _c=False, x=lid: self._select_location(x))
+            self._loc_pills_lay.addWidget(pb)
+        self._loc_pills_lay.addStretch(1)
+
+        cur_loc = next((l for l in locs if str(l["id"]) == self._selected_id), locs[0])
+        is_prim = bool(cur_loc.get("primary"))
+        self._hero_city_lbl.setText(f"{'★ ' if is_prim else ''}{cur_loc['name']}")
+        reg_txt = str(cur_loc.get("region") or f"{cur_loc['lat']:.2f}, {cur_loc['lon']:.2f}")
+        self._hero_region_lbl.setText(reg_txt)
+        self._prim_btn.setVisible(not is_prim)
+        self._del_loc_btn.setEnabled(len(locs) > 1)
+
+        wx = self._forecasts.get(self._selected_id)
+        if wx is None:
+            self._hero_temp_lbl.setText("—°C")
+            self._hero_cond_lbl.setText(self._last_error or "Memuat prakiraan cuaca...")
+            self._hero_meta_lbl.setText("Sumber: Open-Meteo (gratis, tanpa API key)")
+            self._umbrella_pill.hide()
+            self._morgana_tip_lbl.setText("Klik REFRESH untuk mengambil data cuaca terbaru!")
+            _clear_layout(self._hourly_row)
+            _clear_layout(self._daily_lay)
+        else:
+            t_cur = f"{wx.current_temp}°C" if wx.current_temp is not None else "—°C"
+            self._hero_temp_lbl.setText(t_cur)
+            self._hero_cond_lbl.setText(f"{wx.current_icon}  {wx.current_desc}")
+            meta_bits: list[str] = []
+            if wx.feels_like is not None:
+                meta_bits.append(f"Terasa {wx.feels_like}°C")
+            if wx.today_min is not None and wx.today_max is not None:
+                meta_bits.append(f"Hari ini {wx.today_min}–{wx.today_max}°C")
+            if wx.today_rain_prob is not None:
+                meta_bits.append(f"Peluang hujan {wx.today_rain_prob}%")
+            if wx.humidity is not None:
+                meta_bits.append(f"Kelembapan {wx.humidity}%")
+            if wx.wind_kmh is not None:
+                meta_bits.append(f"Angin {wx.wind_kmh} km/j")
+            self._hero_meta_lbl.setText("  ·  ".join(meta_bits) or "—")
+            self._umbrella_pill.setVisible(wx.needs_umbrella)
+            self._morgana_tip_lbl.setText(f"Morgana: {morgana_weather_remark(wx)}")
+
+            # Hourly 3-hour slots
+            _clear_layout(self._hourly_row)
+            for slot in wx.hourly[:6]:
+                tile = _make_card("subcard")
+                tl = QVBoxLayout(tile)
+                tl.setContentsMargins(_sc(6, sc, 4), _sc(6, sc, 4), _sc(6, sc, 4), _sc(6, sc, 4))
+                tl.setSpacing(2)
+                for txt, css in (
+                    (slot.time_label, f'color: #9292A4; font-family: "Barlow Condensed", sans-serif; font-size: {_sc(11, sc, 9)}px; font-weight: 800;'),
+                    (slot.icon, f'font-size: {_sc(17, sc, 13)}px;'),
+                    (f"{slot.temp}°C" if slot.temp is not None else "—", f'color: #FFFFFF; font-family: "Barlow Condensed", sans-serif; font-size: {_sc(13, sc, 10)}px; font-weight: 800;'),
+                    (f"💧{slot.rain_prob}%" if slot.rain_prob is not None else "", f'color: {"#FF7882" if (slot.rain_prob or 0) >= 50 else "#7F8AA6"}; font-size: {_sc(10, sc, 8)}px; font-weight: bold;'),
+                ):
+                    lb = QLabel(txt)
+                    lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    lb.setStyleSheet(css)
+                    tl.addWidget(lb)
+                self._hourly_row.addWidget(tile, 1)
+
+            # 5-day forecast rows
+            _clear_layout(self._daily_lay)
+            for day in wx.daily[:5]:
+                r = QHBoxLayout()
+                r.setSpacing(_sc(8, sc, 5))
+                dlbl = QLabel(day.day_label)
+                dlbl.setFixedWidth(_sc(68, sc, 54))
+                dlbl.setStyleSheet(
+                    f'color: {"#FAD02C" if day.day_label == "Hari ini" else "#FFFFFF"}; '
+                    f'font-size: {_sc(12, sc, 10)}px; font-weight: bold;'
+                )
+                r.addWidget(dlbl)
+                clbl = QLabel(f"{day.icon}  {day.desc}")
+                clbl.setStyleSheet(f'color: #D2D2E2; font-size: {_sc(12, sc, 10)}px;')
+                r.addWidget(clbl, 1)
+                if day.rain_prob is not None:
+                    need = day.rain_prob >= 50
+                    rlbl = QLabel(f"☔ {day.rain_prob}%" if need else f"💧 {day.rain_prob}%")
+                    rlbl.setStyleSheet(
+                        f'color: {"#FF7882" if need else "#9292A4"}; '
+                        f'font-family: "Barlow Condensed", sans-serif; '
+                        f'font-size: {_sc(11, sc, 9)}px; font-weight: 800;'
+                    )
+                    r.addWidget(rlbl)
+                t_rng = f"{day.temp_min}–{day.temp_max}°C" if (day.temp_min is not None and day.temp_max is not None) else "—"
+                tlbl = QLabel(t_rng)
+                tlbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                tlbl.setFixedWidth(_sc(76, sc, 60))
+                tlbl.setStyleSheet(
+                    f'color: #FFFFFF; font-family: "Barlow Condensed", sans-serif; '
+                    f'font-size: {_sc(12, sc, 10)}px; font-weight: 800;'
+                )
+                r.addWidget(tlbl)
+                self._daily_lay.addLayout(r)
+
+        # Multi-location overview strip
+        _clear_layout(self._all_locs_lay)
+        if len(locs) >= 2:
+            self._all_card.show()
+            for loc in locs:
+                lid = str(loc["id"])
+                w = self._forecasts.get(lid)
+                summary = format_briefing_weather_line(w) if w else f"📍 {loc['name']}: memuat..."
+                row = QHBoxLayout()
+                row.setSpacing(_sc(6, sc, 4))
+                slbl = QLabel(("★ " if loc.get("primary") else "") + summary)
+                slbl.setWordWrap(True)
+                slbl.setStyleSheet(
+                    f'color: {"#FAD02C" if lid == self._selected_id else "#D6D6E4"}; '
+                    f'font-size: {_sc(12, sc, 10)}px; font-weight: {"bold" if lid == self._selected_id else "normal"};'
+                )
+                row.addWidget(slbl, 1)
+                if lid != self._selected_id:
+                    jb = self._btn("LIHAT", variant="soft", display=True, px=9)
+                    jb.setFixedHeight(_sc(22, sc, 19))
+                    jb.clicked.connect(lambda _c=False, x=lid: self._select_location(x))
+                    row.addWidget(jb)
+                self._all_locs_lay.addLayout(row)
+        else:
+            self._all_card.hide()

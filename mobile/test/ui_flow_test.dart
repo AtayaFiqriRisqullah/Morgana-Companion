@@ -152,7 +152,7 @@ void main() {
       const Size(412, 915), // Standard modern Android phone
       const Size(800, 1280), // Android tablet
     ];
-    final tabs = ['home', 'finance', 'tasks', 'notes', 'events', 'stats', 'timer', 'ask', 'settings'];
+    final tabs = ['home', 'finance', 'weather', 'tasks', 'notes', 'events', 'stats', 'timer', 'ask', 'settings'];
 
     for (final vp in viewports) {
       for (final tab in tabs) {
@@ -163,7 +163,45 @@ void main() {
       }
     }
 
+    // Exercise WeatherScreen + LOKASI preset addition at compact 360x640 viewport
+    app.navigateTo('weather');
+    await _pumpAppAtSize(tester, app, const Size(360, 640));
+    expect(find.text('WEATHER'), findsWidgets);
+    await tester.tap(find.text('+ LOKASI'));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(tester.takeException(), isNull);
+    expect(find.text('TAMBAH LOKASI CUACA'), findsOneWidget);
+    final jktBtn = find.text('+ Jakarta');
+    await tester.ensureVisible(jktBtn);
+    await tester.tap(jktBtn);
+    await _flushDiskIo(tester);
+    expect(app.weatherLocations.all().any((l) => l['name'] == 'Jakarta'), isTrue);
+    expect(tester.takeException(), isNull);
+
+    // Exercise FinanceScreen + TAB bottom sheet when Sheet mode + missingTab active
+    await tester.runAsync(() async {
+      await app.settings.updateAll({'finance_sheets_enabled': true});
+    });
+    app.sheetMissingTab = true;
+    app.navigateTo('finance');
+    await _pumpAppAtSize(tester, app, const Size(412, 915));
+    expect(find.text('+ TAB'), findsOneWidget);
+    await tester.tap(find.text('+ TAB'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.takeException(), isNull);
+    expect(find.text('BUAT TAB GOOGLE SHEETS'), findsOneWidget);
+    expect(find.text('MONTHLY BUDGET'), findsOneWidget);
+    expect(find.text('CUSTOM TAB'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('BUAT TAB GOOGLE SHEETS'), findsNothing);
+
     // Exercise Ask Morgana offline command execution end-to-end
+    await tester.runAsync(() async {
+      await app.settings.updateAll({'finance_sheets_enabled': false});
+    });
     app.navigateTo('ask');
     await _pumpAppAtSize(tester, app, const Size(412, 915));
     await tester.ensureVisible(find.text('SALDO'));

@@ -12,6 +12,7 @@ import 'native_bridge.dart';
 import 'rupiah.dart';
 import 'sheets_sync.dart';
 import 'storage.dart';
+import 'weather_service.dart';
 
 enum P5ToastTone { ok, gold, warn, err, info }
 
@@ -43,8 +44,8 @@ class ManualTimerItem {
   });
 }
 
-/// Central ChangeNotifier orchestrating all 7 stores, live Finance Sheets sync,
-/// Morgana state, Focus/Manual timers, Quick Command/AI, and floating toast notifications.
+/// Central ChangeNotifier orchestrating all 8 stores, live Finance Sheets sync,
+/// multi-location Weather forecasts, Morgana state, Focus/Manual timers, and toasts.
 class MorganaAppState extends ChangeNotifier {
   late final FinanceStore finance;
   late final TaskStore tasks;
@@ -52,11 +53,14 @@ class MorganaAppState extends ChangeNotifier {
   late final LocalEventStore events;
   late final SocialStatsStore stats;
   late final HabitStore habits;
+  late final WeatherLocationStore weatherLocations;
   late final SettingsStore settings;
+  late final File _weatherCacheFile;
 
   final MorganaAudioService audio;
   final GoogleSheetsFinanceClient sheetsClient;
   final MorganaAiClient aiClient;
+  final WeatherService weatherService;
 
   bool ready = false;
   String activeTab = 'home';
@@ -66,6 +70,7 @@ class MorganaAppState extends ChangeNotifier {
   String morganaSpeech = '';
   bool morganaTalking = false;
   int _quipIdx = 0;
+  bool _initialMorningGreeting = false;
 
   // Global floating Persona 5 toast
   P5ToastMessage? currentToast;
@@ -76,8 +81,15 @@ class MorganaAppState extends ChangeNotifier {
   int financeMonth = DateTime.now().month;
   bool sheetBusy = false;
   String sheetError = '';
+  bool sheetMissingTab = false;
   final Map<String, FinanceSheetMonthData> _sheetCache = {};
   FinanceSheetMonthData? sheetData;
+
+  // Multi-location Weather state (Open-Meteo, no API key)
+  bool weatherBusy = false;
+  String weatherError = '';
+  WeatherFetchResult? weatherData;
+  DateTime? _lastWeatherFetch;
 
   // Focus & Manual Timers
   bool focusRunning = false;
@@ -94,7 +106,7 @@ class MorganaAppState extends ChangeNotifier {
   // Alerts deferred silently while user is asleep (Sleep Mode)
   final List<String> _deferredAlerts = [];
 
-  // 2-Way Companion JSON Sync state (Tasks, Notes, Stats, Events, Habits)
+  // 2-Way Companion JSON Sync state (Tasks, Notes, Stats, Events, Habits, Weather Locations)
   bool companionSyncBusy = false;
   String companionSyncError = '';
   String companionLastSyncedAt = '';
@@ -105,6 +117,7 @@ class MorganaAppState extends ChangeNotifier {
   Timer? _sheetPollTimer;
   Timer? _companionDebounceTimer;
   Timer? _companionPollTimer;
+  Timer? _weatherPollTimer;
   Timer? _talkTimer;
   bool _disposed = false;
 
@@ -115,9 +128,11 @@ class MorganaAppState extends ChangeNotifier {
     MorganaAudioService? audioService,
     GoogleSheetsFinanceClient? sheets,
     MorganaAiClient? ai,
+    WeatherService? weather,
   })  : audio = audioService ?? MorganaAudioService(),
         sheetsClient = sheets ?? GoogleSheetsFinanceClient(),
-        aiClient = ai ?? MorganaAiClient();
+        aiClient = ai ?? MorganaAiClient(),
+        weatherService = weather ?? WeatherService();
 
   Future<void> init({Directory? storageDirOverride, bool enablePlatformHooks = true}) async {
     final dir = storageDirOverride ?? await getApplicationDocumentsDirectory();
@@ -127,7 +142,9 @@ class MorganaAppState extends ChangeNotifier {
     events = LocalEventStore(File('${dir.path}/local_events.json'));
     stats = SocialStatsStore(File('${dir.path}/social_stats.json'));
     habits = HabitStore(File('${dir.path}/habits.json'));
+    weatherLocations = WeatherLocationStore(File('${dir.path}/weather_locations.json'));
     settings = SettingsStore(File('${dir.path}/settings.json'));
+    _weatherCacheFile = File('${dir.path}/weather_cache.json');
 
     await Future.wait([
       finance.load(),
@@ -136,8 +153,11 @@ class MorganaAppState extends ChangeNotifier {
       events.load(),
       stats.load(),
       habits.load(),
+      weatherLocations.load(),
       settings.load(),
     ]);
+
+    weatherData = await WeatherService.loadCache(_weatherCacheFile);
 
     // Auto-schedule 2-way Google Sheets sync whenever any companion store is mutated locally
     tasks.onMutated = scheduleCompanionSync;
@@ -145,6 +165,7 @@ class MorganaAppState extends ChangeNotifier {
     events.onMutated = scheduleCompanionSync;
     stats.onMutated = scheduleCompanionSync;
     habits.onMutated = scheduleCompanionSync;
+    weatherLocations.onMutated = scheduleCompanionSync;
 
     audio.applySettings(
       soundEnabled: settings['sound_enabled'] == true,
@@ -154,16 +175,23 @@ class MorganaAppState extends ChangeNotifier {
     focusLeftSec = ((settings['focus_min'] as num?)?.toInt() ?? 25) * 60;
     focusTotalSec = focusLeftSec;
 
+    final nowHour = DateTime.now().hour;
     if (settings['sleep_mode'] == true) {
       morganaSpeech = "Sleep Mode is on—I'll assume you're asleep and keep everything quiet. Tap AWAKE when you're back!";
       morganaEmotion = 'neutral';
     } else {
-      morganaSpeech = greetingForHour(DateTime.now().hour, (settings['ai_call_user'] ?? 'Joker').toString());
+      final baseGreet = greetingForHour(nowHour, (settings['ai_call_user'] ?? 'Joker').toString());
+      _initialMorningGreeting = nowHour >= 4 && nowHour < 12;
+      if (_initialMorningGreeting && weatherData != null && weatherData!.items.isNotEmpty) {
+        morganaSpeech = '$baseGreet ${formatBriefingWeatherLine(weatherData!.items.first)}';
+      } else {
+        morganaSpeech = baseGreet;
+      }
       morganaEmotion = resolveReaction(
-        morganaSpeech,
+        baseGreet,
         fallback: 'wink',
         context: 'startup',
-        hour: DateTime.now().hour,
+        hour: nowHour,
       ).emotion;
     }
     ready = true;
@@ -186,6 +214,7 @@ class MorganaAppState extends ChangeNotifier {
       if (settings.dataSheetsActive) {
         unawaited(syncCompanionData(silent: true));
       }
+      unawaited(refreshWeather(silent: true));
       _startSheetAutoRefresh();
     }
     notifyListeners();
@@ -213,7 +242,13 @@ class MorganaAppState extends ChangeNotifier {
     activeTab = tab;
     if (tab == 'finance' && settings.financeSheetsActive) {
       unawaited(refreshFinanceSheet(silent: sheetData != null));
-    } else if (const {'tasks', 'notes', 'events', 'stats'}.contains(tab) && settings.dataSheetsActive) {
+    } else if (tab == 'weather') {
+      final last = _lastWeatherFetch;
+      if (last == null || DateTime.now().difference(last).inMinutes >= 10) {
+        unawaited(refreshWeather(silent: weatherData != null));
+      }
+    }
+    if (const {'tasks', 'notes', 'events', 'stats', 'weather'}.contains(tab) && settings.dataSheetsActive) {
       final last = _lastCompanionSyncTime;
       if (last == null || DateTime.now().difference(last).inSeconds >= 15) {
         unawaited(syncCompanionData(silent: true));
@@ -229,6 +264,7 @@ class MorganaAppState extends ChangeNotifier {
     String context = '',
     bool playVoice = true,
   }) {
+    _initialMorningGreeting = false;
     morganaSpeech = line;
     final resolved = resolveReaction(
       line,
@@ -352,6 +388,7 @@ class MorganaAppState extends ChangeNotifier {
     if (isSheetMode) {
       sheetData = _sheetCache[_ymKey(year, month)];
       sheetError = '';
+      sheetMissingTab = false;
       unawaited(refreshFinanceSheet(silent: sheetData != null));
     }
     _safeNotify();
@@ -381,6 +418,12 @@ class MorganaAppState extends ChangeNotifier {
     _companionPollTimer = Timer.periodic(const Duration(seconds: 90), (_) {
       if (!sleepMode && isDataSyncActive && !companionSyncBusy) {
         unawaited(syncCompanionData(silent: true));
+      }
+    });
+    _weatherPollTimer?.cancel();
+    _weatherPollTimer = Timer.periodic(const Duration(minutes: 30), (_) {
+      if (!sleepMode && !weatherBusy) {
+        unawaited(refreshWeather(silent: true));
       }
     });
   }
@@ -424,7 +467,7 @@ class MorganaAppState extends ChangeNotifier {
     companionSyncBusy = true;
     companionSyncError = '';
     if (!silent) {
-      notify('Syncing Tasks, Notes, Stats & Events...', tone: P5ToastTone.info, ms: 1600);
+      notify('Syncing Tasks, Notes, Stats, Events & Weather...', tone: P5ToastTone.info, ms: 1600);
     }
     _safeNotify();
 
@@ -434,6 +477,7 @@ class MorganaAppState extends ChangeNotifier {
       'social_stats': (items: stats.all(), tombstones: stats.tombstones()),
       'local_events': (items: events.all(), tombstones: events.tombstones()),
       'habits': (items: habits.all(), tombstones: habits.tombstones()),
+      'weather_locations': (items: weatherLocations.all(), tombstones: weatherLocations.tombstones()),
     };
 
     final res = await sheetsClient.syncCompanionData(
@@ -477,6 +521,10 @@ class MorganaAppState extends ChangeNotifier {
       await applyMerged('social_stats', stats.all, stats.tombstones, stats.replaceSynced);
       await applyMerged('local_events', events.all, events.tombstones, events.replaceSynced);
       await applyMerged('habits', habits.all, habits.tombstones, habits.replaceSynced);
+      await applyMerged('weather_locations', weatherLocations.all, weatherLocations.tombstones, weatherLocations.replaceSynced);
+      if (res.localChanged.contains('weather_locations') && !_disposed) {
+        unawaited(refreshWeather(silent: true));
+      }
       if (!silent) {
         final c = res.counts;
         notify(
@@ -505,6 +553,7 @@ class MorganaAppState extends ChangeNotifier {
     final m = financeMonth;
     sheetBusy = true;
     sheetError = '';
+    sheetMissingTab = false;
     if (!silent) {
       notify("Syncing '${monthTabName(m)}' from Google Sheets...", tone: P5ToastTone.info, ms: 1600);
     }
@@ -522,17 +571,177 @@ class MorganaAppState extends ChangeNotifier {
       if (financeYear == y && financeMonth == m) {
         sheetData = res;
         sheetError = '';
+        sheetMissingTab = false;
       }
       if (!silent) {
         notify("Synced '${res.tab}' · ${res.transactions.length} entries", tone: P5ToastTone.ok);
       }
     } else {
       sheetError = res.error;
+      if (financeYear == y && financeMonth == m) {
+        sheetMissingTab = res.missingTab;
+      }
       if (!silent) {
         notify(res.error, tone: P5ToastTone.err, ms: 3200);
       }
     }
     _safeNotify();
+  }
+
+  Future<FinanceSheetWriteResult> createFinanceSheetTab({
+    required int year,
+    required int month,
+    String tabName = '',
+    String kind = 'monthly',
+    bool carryOver = true,
+  }) async {
+    if (!settings.sheetsCredentialsReady) {
+      const err = FinanceSheetWriteResult(
+        ok: false,
+        tab: '',
+        error: 'Configure Sheet ID & kunci-google.json in Settings first.',
+      );
+      notify(err.error, tone: P5ToastTone.warn, ms: 2800);
+      return err;
+    }
+    if (sheetBusy) {
+      notify('Google Sheets sedang sibuk, tunggu sebentar...', tone: P5ToastTone.info, ms: 1400);
+      return const FinanceSheetWriteResult(ok: false, tab: '', error: 'Google Sheets busy.');
+    }
+    final targetLabel = tabName.trim().isNotEmpty ? tabName.trim() : monthTabName(month);
+    sheetBusy = true;
+    sheetError = '';
+    notify("Membuat tab '$targetLabel' di Google Sheets...", tone: P5ToastTone.info, ms: 1800);
+    _safeNotify();
+
+    final res = await sheetsClient.createFinanceMonthTab(
+      rawSheetId: (settings['sheets_sync_id'] ?? '').toString(),
+      keyJson: (settings['sheets_key_json'] ?? '').toString(),
+      year: year,
+      month: month,
+      tabName: tabName,
+      kind: kind,
+      carryOver: carryOver,
+    );
+    sheetBusy = false;
+    if (res.ok) {
+      audio.playSfx('select');
+      sheetMissingTab = false;
+      notify(res.message, tone: P5ToastTone.ok, ms: 3000);
+      morganaSay("Tab '${res.tab}' sudah dibuat di Google Sheets!", emotion: 'excited', voice: 'dekita');
+      if (kind == 'monthly') {
+        _sheetCache.remove(_ymKey(year, month));
+        financeYear = year;
+        financeMonth = month;
+        if (isSheetMode) {
+          await refreshFinanceSheet(silent: true);
+        }
+      }
+    } else {
+      sheetError = res.error;
+      notify(res.error, tone: P5ToastTone.err, ms: 3400);
+    }
+    _safeNotify();
+    return res;
+  }
+
+  // -- Multi-Location Weather (Open-Meteo, no API key) -----------------------
+  bool _weatherDirty = false;
+
+  Future<void> refreshWeather({bool silent = false}) async {
+    if (_disposed) return;
+    if (weatherBusy) {
+      _weatherDirty = true;
+      return;
+    }
+    final locs = weatherLocations.all();
+    if (locs.isEmpty) return;
+
+    _weatherDirty = false;
+    weatherBusy = true;
+    weatherError = '';
+    if (!silent) {
+      notify('Memuat prakiraan cuaca ${locs.length} lokasi...', tone: P5ToastTone.info, ms: 1500);
+    }
+    _safeNotify();
+
+    final res = await weatherService.fetchForecasts(locs);
+    weatherBusy = false;
+    if (res.ok) {
+      weatherData = res;
+      weatherError = '';
+      _lastWeatherFetch = DateTime.now();
+      unawaited(WeatherService.saveCache(_weatherCacheFile, res.items, res.fetchedAt));
+      if (_initialMorningGreeting && !sleepMode && res.items.isNotEmpty) {
+        final baseGreet = greetingForHour(DateTime.now().hour, (settings['ai_call_user'] ?? 'Joker').toString());
+        morganaSpeech = '$baseGreet ${formatBriefingWeatherLine(res.items.first)}';
+      }
+      if (!silent) {
+        notify('Cuaca diperbarui (${res.items.length} lokasi · ${res.fetchedAt})', tone: P5ToastTone.ok);
+      }
+    } else {
+      weatherError = res.error;
+      if (weatherData == null) {
+        final cached = await WeatherService.loadCache(_weatherCacheFile);
+        if (cached != null) weatherData = cached;
+      }
+      if (!silent) {
+        notify(res.error, tone: P5ToastTone.warn, ms: 3000);
+      }
+    }
+    _safeNotify();
+
+    if (_weatherDirty && !_disposed) {
+      _weatherDirty = false;
+      unawaited(refreshWeather(silent: true));
+    }
+  }
+
+  Future<WeatherSearchResult> searchWeatherCities(String query) => weatherService.searchLocations(query);
+
+  Future<(Map<String, dynamic>?, String)> addWeatherLocation({
+    required String name,
+    String region = '',
+    required double lat,
+    required double lon,
+    bool makePrimary = false,
+  }) async {
+    final (added, err) = await weatherLocations.addLocation(
+      name: name,
+      region: region,
+      lat: lat,
+      lon: lon,
+      makePrimary: makePrimary,
+    );
+    if (added == null) return (null, err);
+    audio.playSfx('select');
+    notify("Lokasi '${added['name']}' ditambahkan!", tone: P5ToastTone.ok);
+    _safeNotify();
+    unawaited(refreshWeather(silent: true));
+    return (added, '');
+  }
+
+  Future<bool> setPrimaryWeatherLocation(String id) async {
+    final ok = await weatherLocations.setPrimary(id);
+    if (!ok) return false;
+    audio.playSfx('select');
+    notify("Lokasi utama: ${weatherLocations.primary['name']}", tone: P5ToastTone.gold);
+    _safeNotify();
+    unawaited(refreshWeather(silent: true));
+    return true;
+  }
+
+  Future<bool> removeWeatherLocation(String id) async {
+    final (removed, err) = await weatherLocations.removeLocation(id);
+    if (removed == null) {
+      if (err.isNotEmpty) notify(err, tone: P5ToastTone.warn);
+      return false;
+    }
+    audio.playSfx('close');
+    notify("Lokasi '${removed['name']}' dihapus", tone: P5ToastTone.info);
+    _safeNotify();
+    unawaited(refreshWeather(silent: true));
+    return true;
   }
 
   Future<bool> enableFinanceSheetQuick() async {
@@ -1028,6 +1237,7 @@ class MorganaAppState extends ChangeNotifier {
     _sheetPollTimer?.cancel();
     _companionDebounceTimer?.cancel();
     _companionPollTimer?.cancel();
+    _weatherPollTimer?.cancel();
     _talkTimer?.cancel();
     unawaited(audio.dispose());
     super.dispose();

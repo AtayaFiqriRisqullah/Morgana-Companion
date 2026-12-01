@@ -13,6 +13,7 @@ import 'package:morgana_companion/core/gemini_ai.dart';
 import 'package:morgana_companion/core/rupiah.dart';
 import 'package:morgana_companion/core/sheets_sync.dart';
 import 'package:morgana_companion/core/storage.dart';
+import 'package:morgana_companion/core/weather_service.dart';
 import 'package:pointycastle/export.dart' as pc;
 
 Uint8List _asn1Len(int len) {
@@ -718,7 +719,7 @@ void main() {
         expect(r1.ok, isTrue, reason: r1.error);
         expect(createdSyncTab, isTrue);
         expect(lastValueInputOption, 'RAW');
-        expect(tabs[kCompanionSyncTab]?.length, 6); // header + 5 stores
+        expect(tabs[kCompanionSyncTab]?.length, 1 + kCompanionSyncStores.length); // header + 6 stores
         expect(tabs['Morgana']?.length, 2); // header + 1 active task
 
         // 2nd sync immediately after: converged -> ZERO PUT calls!
@@ -817,6 +818,273 @@ void main() {
       } finally {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
+    });
+  });
+
+  group('Multi-Location Weather & Create Google Sheets Tab', () {
+    test('WeatherService parses batched Open-Meteo forecasts, geocoding, cache & umbrella remarks', () async {
+      expect(wmoInfo(0), ('Cerah', '☀️'));
+      expect(wmoInfo(61), ('Hujan ringan', '🌧️'));
+      expect(wmoInfo(95), ('Badai petir', '⛈️'));
+      expect(isRainyWmo(63), isTrue);
+      expect(isRainyWmo(0), isFalse);
+
+      expect(parseQuickCommand('cuaca').tab, 'weather');
+      expect(parseQuickCommand('weather').tab, 'weather');
+      expect(parseQuickCommand('buka cuaca').tab, 'weather');
+      expect(parseQuickCommand('open weather').tab, 'weather');
+
+      Map<String, dynamic> sampleCity(double temp, int code, int rain) => {
+            'current': {
+              'time': '2026-12-01T09:00',
+              'temperature_2m': temp,
+              'apparent_temperature': temp + 2,
+              'relative_humidity_2m': 80,
+              'weather_code': code,
+              'wind_speed_10m': 11,
+            },
+            'hourly': {
+              'time': [
+                for (var h = 0; h < 24; h++) '2026-12-01T${h.toString().padLeft(2, '0')}:00',
+                for (var h = 0; h < 12; h++) '2026-12-02T${h.toString().padLeft(2, '0')}:00',
+              ],
+              'temperature_2m': [for (var h = 0; h < 36; h++) 26 + (h % 5)],
+              'precipitation_probability': [for (var h = 0; h < 36; h++) rain],
+              'weather_code': [for (var h = 0; h < 36; h++) code],
+            },
+            'daily': {
+              'time': ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05'],
+              'weather_code': [code, 2, 0, 80, 95],
+              'temperature_2m_min': [23, 24, 22, 23, 22],
+              'temperature_2m_max': [31, 32, 33, 30, 29],
+              'precipitation_probability_max': [rain, 20, 10, 65, 90],
+            },
+          };
+
+      var forecastCalls = 0;
+      final mockHttp = MockClient((req) async {
+        final url = req.url.toString();
+        if (url.contains('api.open-meteo.com/v1/forecast')) {
+          forecastCalls++;
+          return http.Response(jsonEncode([sampleCity(33, 0, 10), sampleCity(28, 61, 80)]), 200);
+        }
+        if (url.contains('geocoding-api.open-meteo.com')) {
+          return http.Response(
+            jsonEncode({
+              'results': [
+                {'name': 'Bandung', 'admin1': 'Jawa Barat', 'country': 'Indonesia', 'latitude': -6.9175, 'longitude': 107.6191},
+                {'name': 'Bandung', 'admin1': 'Jawa Barat', 'country': 'Indonesia', 'latitude': -6.9175, 'longitude': 107.6191},
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('Not Found', 404);
+      });
+
+      final svc = WeatherService(client: mockHttp);
+      final locs = [
+        {'id': 'loc_jkt', 'name': 'Jakarta', 'region': 'DKI Jakarta', 'lat': -6.2088, 'lon': 106.8456, 'primary': false},
+        {'id': 'loc_yogyakarta', 'name': 'Yogyakarta', 'region': 'DI Yogyakarta', 'lat': -7.7956, 'lon': 110.3695, 'primary': true},
+      ];
+      final res = await svc.fetchForecasts(locs);
+      expect(res.ok, isTrue);
+      expect(forecastCalls, 1, reason: 'All locations must be fetched in ONE batched request');
+      expect(res.items.length, 2);
+      expect(res.items.first.name, 'Yogyakarta');
+      expect(res.items.first.needsUmbrella, isTrue);
+      expect(res.items.first.hourly.length, 6);
+      expect(res.items.first.daily.length, 5);
+      expect(formatBriefingWeatherLine(res.items.first), contains('bawa payung'));
+      expect(morganaWeatherRemark(res.items.first).toLowerCase(), contains('payung'));
+
+      final sr = await svc.searchLocations('Bandung');
+      expect(sr.ok, isTrue);
+      expect(sr.results.length, 1);
+      expect(sr.results.first['region'], 'Jawa Barat, Indonesia');
+
+      // Cache round-trip + WeatherLocationStore CRUD + settings migration
+      final tmp = Directory.systemTemp.createTempSync('morgana_wx_test_');
+      try {
+        final cacheFile = File('${tmp.path}/weather_cache.json');
+        await WeatherService.saveCache(cacheFile, res.items, '07:30');
+        final cached = await WeatherService.loadCache(cacheFile);
+        expect(cached, isNotNull);
+        expect(cached!.fromCache, isTrue);
+        expect(cached.items.length, 2);
+
+        final store = WeatherLocationStore(File('${tmp.path}/weather_locations.json'));
+        await store.load();
+        expect(store.all().length, 1);
+        expect(store.primary['id'], 'loc_yogyakarta');
+        final (jkt, err1) = await store.addLocation(name: 'Jakarta', region: 'DKI Jakarta', lat: -6.2088, lon: 106.8456);
+        expect(err1, isEmpty);
+        expect(jkt, isNotNull);
+        await store.setPrimary(jkt!['id'].toString());
+        expect(store.primary['name'], 'Jakarta');
+        final (removed, err2) = await store.removeLocation(jkt['id'].toString());
+        expect(err2, isEmpty);
+        expect(removed, isNotNull);
+        expect(store.tombstones().containsKey(jkt['id'].toString()), isTrue);
+        expect(store.primary['id'], 'loc_yogyakarta');
+
+        // Legacy settings migration adds 'weather' to enabled_tabs once
+        final legFile = File('${tmp.path}/legacy_wx_settings.json');
+        await legFile.writeAsString(jsonEncode({
+          'enabled_tabs': ['tasks', 'notes', 'finance', 'settings'],
+        }));
+        final st = SettingsStore(legFile);
+        await st.load();
+        expect(st.enabledTabs, contains('weather'));
+        expect(st['weather_tab_migrated'], isTrue);
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('createFinanceMonthTab clones + carries over balances, protects formula D9, falls back to fresh bot-wa template, and creates custom tabs', () async {
+      expect(sanitizeSheetTabName("  'Tabungan [2027]:*?/\\'  "), 'Tabungan 2027');
+      expect(sanitizeSheetTabName('///'), '');
+
+      final (pem, _) = _generateTestRsaPkcs8Pem();
+      final saJson = jsonEncode({
+        'type': 'service_account',
+        'client_email': 'morgana-tab@project.iam.gserviceaccount.com',
+        'private_key': pem,
+        'token_uri': 'https://oauth2.googleapis.com/token',
+      });
+
+      final recordedCalls = <(String, Map<String, dynamic>)>[];
+      var d9IsFormula = false;
+      var sheetsMeta = <Map<String, dynamic>>[
+        {'properties': {'sheetId': 1, 'title': 'September', 'index': 0}},
+        {'properties': {'sheetId': 2, 'title': 'November', 'index': 1}},
+      ];
+
+      final mockHttp = MockClient((req) async {
+        final url = req.url.toString();
+        if (url.contains('oauth2.googleapis.com/token')) {
+          return http.Response(jsonEncode({'access_token': 'tok-tab'}), 200);
+        }
+        if (req.method == 'GET' && url.contains('fields=sheets.properties')) {
+          return http.Response(jsonEncode({'sheets': sheetsMeta}), 200);
+        }
+        if (req.method == 'GET' && url.contains('values:batchGet')) {
+          return http.Response(
+            jsonEncode({
+              'valueRanges': [
+                {'values': [['Hasil Akhir', 'Nilai'], ['Sisa Uang', 450000]]},
+                {'values': [['Saldo Bank', 'Nilai'], ['BNI', 700000], ['Mandiri', 300000]]},
+              ],
+            }),
+            200,
+          );
+        }
+        if (req.method == 'GET' && url.contains('valueRenderOption=FORMULA')) {
+          return http.Response(
+            jsonEncode({
+              'values': [
+                ['Sisa Bulanan', '2026-11-01', d9IsFormula ? '=Oktober!H12' : 100000]
+              ]
+            }),
+            200,
+          );
+        }
+        if (req.method == 'POST' && url.contains(':batchUpdate') && !url.contains('values:batchUpdate')) {
+          recordedCalls.add(('sheet.batchUpdate', jsonDecode(req.body) as Map<String, dynamic>));
+          return http.Response(jsonEncode({'replies': [{}]}), 200);
+        }
+        if (req.method == 'POST' && url.contains('values:batchClear')) {
+          recordedCalls.add(('values.batchClear', jsonDecode(req.body) as Map<String, dynamic>));
+          return http.Response(jsonEncode({}), 200);
+        }
+        if (req.method == 'POST' && url.contains('values:batchUpdate')) {
+          recordedCalls.add(('values.batchUpdate', jsonDecode(req.body) as Map<String, dynamic>));
+          return http.Response(jsonEncode({}), 200);
+        }
+        return http.Response('Not Found', 404);
+      });
+
+      final client = GoogleSheetsFinanceClient(client: mockHttp);
+
+      // (A) Clone November -> Desember + carryOver=true
+      final r1 = await client.createFinanceMonthTab(
+        rawSheetId: '1AbCdEfGhIjKlMnOpQrStUvWxYz',
+        keyJson: saJson,
+        year: 2026,
+        month: 12,
+        carryOver: true,
+      );
+      expect(r1.ok, isTrue, reason: r1.error);
+      expect(r1.tab, 'Desember');
+      final dupReq = recordedCalls.firstWhere((c) => c.$1 == 'sheet.batchUpdate').$2;
+      expect(((dupReq['requests'] as List).first as Map)['duplicateSheet']['sourceSheetId'], 2);
+      final clrReq = recordedCalls.firstWhere((c) => c.$1 == 'values.batchClear').$2;
+      expect((clrReq['ranges'] as List), contains("'Desember'!B36:D"));
+      expect((clrReq['ranges'] as List), contains("'Desember'!P36:R"));
+      final upReq = recordedCalls.firstWhere((c) => c.$1 == 'values.batchUpdate').$2;
+      final dataList = (upReq['data'] as List).cast<Map<String, dynamic>>();
+      final b9 = dataList.firstWhere((d) => d['range'] == "'Desember'!B9:D9");
+      expect((b9['values'] as List).first[2], 450000);
+      final bankUp = dataList.firstWhere((d) => d['range'] == "'Desember'!T10:V11");
+      expect((bankUp['values'] as List).length, 2);
+
+      // (B) Protect formula D9
+      recordedCalls.clear();
+      d9IsFormula = true;
+      final r2 = await client.createFinanceMonthTab(
+        rawSheetId: '1AbCdEfGhIjKlMnOpQrStUvWxYz',
+        keyJson: saJson,
+        year: 2026,
+        month: 12,
+        carryOver: true,
+      );
+      expect(r2.ok, isTrue);
+      final up2 = (recordedCalls.firstWhere((c) => c.$1 == 'values.batchUpdate').$2['data'] as List);
+      expect(up2.any((d) => (d as Map)['range'].toString().contains('B9:D9')), isFalse);
+
+      // (C) Fresh bot-wa template fallback when no monthly tabs exist
+      recordedCalls.clear();
+      sheetsMeta = [
+        {'properties': {'sheetId': 9, 'title': 'Morgana', 'index': 0}},
+      ];
+      final r3 = await client.createFinanceMonthTab(
+        rawSheetId: '1AbCdEfGhIjKlMnOpQrStUvWxYz',
+        keyJson: saJson,
+        year: 2026,
+        month: 1,
+      );
+      expect(r3.ok, isTrue);
+      expect(r3.tab, 'Januari');
+      final addReq = recordedCalls.firstWhere((c) => c.$1 == 'sheet.batchUpdate').$2;
+      expect(((addReq['requests'] as List).first as Map)['addSheet']['properties']['title'], 'Januari');
+      final up3 = (recordedCalls.firstWhere((c) => c.$1 == 'values.batchUpdate').$2['data'] as List);
+      expect(up3.any((d) => (d as Map)['range'] == "'Januari'!G9:H12"), isTrue);
+      expect(up3.any((d) => (d as Map)['range'] == "'Januari'!K9:L12"), isTrue);
+
+      // (D) Custom blank tab + duplicate rejection
+      recordedCalls.clear();
+      final r4 = await client.createFinanceMonthTab(
+        rawSheetId: '1AbCdEfGhIjKlMnOpQrStUvWxYz',
+        keyJson: saJson,
+        year: 2026,
+        month: 1,
+        tabName: 'Tabungan 2027',
+        kind: 'custom',
+      );
+      expect(r4.ok, isTrue);
+      expect(r4.tab, 'Tabungan 2027');
+
+      final rDup = await client.createFinanceMonthTab(
+        rawSheetId: '1AbCdEfGhIjKlMnOpQrStUvWxYz',
+        keyJson: saJson,
+        year: 2026,
+        month: 1,
+        tabName: 'Morgana',
+        kind: 'custom',
+      );
+      expect(rDup.ok, isFalse);
+      expect(rDup.error, contains('already exists'));
     });
   });
 }

@@ -75,22 +75,24 @@ import sprites
 from sprites import EYE_CLOSED, EYE_HALF, EYE_OPEN, MOUTH_BASE, MorganaSprites
 from storage_manager import (RADIAL_TAB_KEYS, SOCIAL_STAT_KEYS, SOCIAL_STATS, FinanceStore,
                              HabitStore, LocalEventStore, NoteStore, SettingsStore,
-                             SocialStatsStore, TaskStore, format_rupiah, overall_confidant_level,
-                             parse_dt, stat_level, stat_rank_title)
+                             SocialStatsStore, TaskStore, WeatherLocationStore, format_rupiah,
+                             overall_confidant_level, parse_dt, stat_level, stat_rank_title)
 from theme import (BLACK, BLUE, GOLD, LIGHT_RED, MENU_QSS, P5_MINT_FG,
                    P5_SURFACE, RED, UI_SCALE_PRESETS, WHITE, lerp_color,
                    load_fonts, menu_qss, p5_dialogue_font, p5_font, pen, scale_polygon,
                    star_polygon, tapered_wedge)
 from ui_dialogs import (BriefingDialog, EventsDialog, FinanceDialog, NotesDialog,
                         QuickCommandDialog, SettingsDialog, SocialStatsDialog, TasksDialog,
-                        TimerDialog, WrapUpDialog)
+                        TimerDialog, WeatherDialog, WrapUpDialog)
 from sheets_sync import (FinanceSheetMonthData, FinanceSheetWriteResult,
                          SheetsCompanionSyncResult, SheetsPushResult, SheetsSyncConfig,
-                         clear_finance_cells_in_sheets, fetch_finance_month_from_sheets,
-                         forbidden_bank_word, merge_store_payload, push_tasks_to_sheets,
-                         serialize_tasks_to_rows, sync_companion_data_with_sheets,
-                         test_sheets_connection, update_finance_tx_in_sheets,
-                         write_finance_tx_to_sheets)
+                         clear_finance_cells_in_sheets, create_finance_month_tab_in_sheets,
+                         fetch_finance_month_from_sheets, forbidden_bank_word,
+                         merge_store_payload, push_tasks_to_sheets, serialize_tasks_to_rows,
+                         sync_companion_data_with_sheets, test_sheets_connection,
+                         update_finance_tx_in_sheets, write_finance_tx_to_sheets)
+from weather_service import (WeatherFetchResult, WeatherSearchResult, fetch_weather_forecasts,
+                             load_weather_cache, save_weather_cache, search_weather_locations)
 
 try:
     import psutil
@@ -2481,6 +2483,7 @@ class RadialMenu(QWidget):
         ("talk",    "TALK",    "Chat with Mona",  -1, 1),
         ("stats",   "STATS",   "Social Stats",    +1, 2),
         ("finance", "FINANCE", "Money & Budget",  +1, 2),
+        ("weather", "WEATHER", "City Forecast",   -1, 2),
         ("system",  "SYSTEM",  "Options & Sleep", -1, 2),
     )
 
@@ -2987,6 +2990,14 @@ class RadialMenu(QWidget):
                 QPointF(cx - s * 0.92, cy),
             ]))
             p.drawLine(QPointF(cx - s * 0.42, cy), QPointF(cx + s * 0.42, cy))
+        elif key == "weather":
+            p.drawEllipse(QPointF(cx, cy), s * 0.48, s * 0.48)
+            for ang in (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0):
+                rad = math.radians(ang)
+                p.drawLine(
+                    QPointF(cx + math.cos(rad) * s * 0.72, cy + math.sin(rad) * s * 0.72),
+                    QPointF(cx + math.cos(rad) * s * 1.08, cy + math.sin(rad) * s * 1.08),
+                )
         else:  # system
             p.drawEllipse(QPointF(cx, cy), s * 0.40, s * 0.40)
             p.drawEllipse(QPointF(cx, cy), s * 0.86, s * 0.86)
@@ -3627,6 +3638,95 @@ class FinanceSheetsWorker(QObject):
             ctx,
         )
 
+    def create_tab(self, cfg: SheetsSyncConfig, payload: dict) -> bool:
+        p = dict(payload)
+        return self._run_write_op(
+            "create_tab",
+            lambda: create_finance_month_tab_in_sheets(
+                cfg,
+                self._base_dir,
+                year=int(p.get("year") or date.today().year),
+                month=int(p.get("month") or date.today().month),
+                tab_name=str(p.get("tab_name") or ""),
+                kind=str(p.get("kind") or "monthly"),
+                carry_over=bool(p.get("carry_over", True)),
+            ),
+            {"payload": p},
+        )
+
+
+class WeatherWorker(QObject):
+    """Non-blocking background worker for Open-Meteo multi-location forecast & geocoding."""
+
+    fetch_done = pyqtSignal(object)   # WeatherFetchResult
+    search_done = pyqtSignal(object)  # WeatherSearchResult
+
+    def __init__(self, cache_path: Path, parent=None) -> None:
+        super().__init__(parent)
+        self._cache_path = Path(cache_path)
+        self._lock = threading.Lock()
+        self._fetch_busy = False
+        self._pending_locs: list[dict] | None = None
+        self._search_busy = False
+
+    def fetch(self, locations: list[dict]) -> None:
+        """Fetch all saved locations in 1 batched Open-Meteo call (coalesces rapid triggers)."""
+        snap = [dict(x) for x in (locations or ())]
+        with self._lock:
+            if self._fetch_busy:
+                self._pending_locs = snap
+                return
+            self._fetch_busy = True
+            self._pending_locs = None
+
+        def _run(cur_locs: list[dict]) -> None:
+            while True:
+                try:
+                    res = fetch_weather_forecasts(cur_locs)
+                    if res.ok and res.items:
+                        save_weather_cache(self._cache_path, res.items, res.fetched_at)
+                    elif not res.ok:
+                        cached = load_weather_cache(self._cache_path)
+                        if cached is not None:
+                            # Keep cached data available when offline while preserving error info
+                            res = WeatherFetchResult(
+                                ok=True,
+                                items=cached.items,
+                                fetched_at=cached.fetched_at,
+                                from_cache=True,
+                                error=res.error,
+                            )
+                except Exception as exc:
+                    res = WeatherFetchResult(ok=False, error=f"Weather fetch failed ({type(exc).__name__}).")
+                self.fetch_done.emit(res)
+                with self._lock:
+                    nxt = self._pending_locs
+                    self._pending_locs = None
+                    if nxt is None:
+                        self._fetch_busy = False
+                        return
+                    cur_locs = nxt
+
+        threading.Thread(target=_run, args=(snap,), daemon=True, name="morgana-weather-fetch").start()
+
+    def search(self, query: str) -> bool:
+        with self._lock:
+            if self._search_busy:
+                return False
+            self._search_busy = True
+
+        def _run() -> None:
+            try:
+                res = search_weather_locations(query)
+            except Exception as exc:
+                res = WeatherSearchResult(ok=False, error=f"Search failed ({type(exc).__name__}).")
+            with self._lock:
+                self._search_busy = False
+            self.search_done.emit(res)
+
+        threading.Thread(target=_run, daemon=True, name="morgana-weather-search").start()
+        return True
+
 
 # ---------------------------------------------------------------------------
 # 8. CONTROLLER
@@ -3670,6 +3770,7 @@ class PetController(QObject):
         self.local_events = LocalEventStore(APP_DIR / "local_events.json")
         self.habits = HabitStore(APP_DIR / "habits.json")
         self.finance = FinanceStore(APP_DIR / "finance.json")
+        self.weather_locations = WeatherLocationStore(APP_DIR / "weather_locations.json")
         self.screen_time = ScreenTimeStore(APP_DIR / "screen_time.json")
         self.awareness = AppAwarenessMonitor()
         self.dialogue_memory = DialogueMemoryStore(APP_DIR / "dialogue_memory.json")
@@ -3698,6 +3799,9 @@ class PetController(QObject):
         self._ai_ambient_last_t = 0.0
         self.sheets_sync = SheetsSyncWorker(APP_DIR, self)
         self.finance_sheets = FinanceSheetsWorker(APP_DIR, self)
+        self.weather_worker = WeatherWorker(APP_DIR / "weather_cache.json", self)
+        self._weather_latest: WeatherFetchResult | None = load_weather_cache(APP_DIR / "weather_cache.json")
+        self._last_weather_fetch_t = 0.0
         self._finance_sheet_latest: FinanceSheetMonthData | None = None
         self._pending_sheet_budget_check: dict | None = None
         self._pending_balance_reply = False
@@ -3712,6 +3816,7 @@ class PetController(QObject):
         self.events_dialog: EventsDialog | None = None
         self.stats_dialog: SocialStatsDialog | None = None
         self.finance_dialog: FinanceDialog | None = None
+        self.weather_dialog: WeatherDialog | None = None
         self.timer_dialog: TimerDialog | None = None
         self.settings_dialog: SettingsDialog | None = None
         self.briefing_dialog: BriefingDialog | None = None
@@ -3799,11 +3904,14 @@ class PetController(QObject):
         self.sheets_sync.test_done.connect(self._on_sheets_test_done)
         self.finance_sheets.month_loaded.connect(self._on_finance_sheet_month_loaded)
         self.finance_sheets.op_done.connect(self._on_finance_sheet_op_done)
+        self.weather_worker.fetch_done.connect(self._on_weather_fetch_done)
+        self.weather_worker.search_done.connect(self._on_weather_search_done)
         self.hotkeys.activated.connect(lambda: self._open_quick_command(toggle=True))
 
-        # Auto-sync Tasks, Notes, Social Stats, Local Events & Habits on any local mutation
+        # Auto-sync Tasks, Notes, Social Stats, Local Events, Habits & Weather Cities on local mutation
         self._last_sheets_sync_t = 0.0
-        for _st in (self.tasks, self.notes, self.social_stats, self.local_events, self.habits):
+        for _st in (self.tasks, self.notes, self.social_stats, self.local_events,
+                    self.habits, self.weather_locations):
             _st.add_mutation_listener(self._schedule_sheets_sync)
 
         self._curfew_timer = QTimer(self)
@@ -3836,6 +3944,9 @@ class PetController(QObject):
         self._finance_auto_sync_timer = QTimer(self)  # 60s silent pull while Finance window is open
         self._finance_auto_sync_timer.setInterval(60_000)
         self._finance_auto_sync_timer.timeout.connect(self._auto_sync_finance_sheets)
+        self._weather_timer = QTimer(self)         # 30m silent weather refresh (paused in sleep mode)
+        self._weather_timer.setInterval(30 * 60_000)
+        self._weather_timer.timeout.connect(self._poll_weather)
 
     # -- siklus hidup -------------------------------------------------------
     def start(self) -> None:
@@ -3851,9 +3962,11 @@ class PetController(QObject):
         self._calendar_timer.start()
         self._awareness_timer.start()
         self._sleep_zzz_timer.start()
+        self._weather_timer.start()
         self._configure_sheets_sync(trigger_initial=True)
         self._schedule_chatter()
         QTimer.singleShot(900, self._startup_report)
+        QTimer.singleShot(2200, self._refresh_weather)
         QTimer.singleShot(3000, self._refresh_calendar)
         QTimer.singleShot(3500, self._preload_finance_sheets)
 
@@ -3862,6 +3975,7 @@ class PetController(QObject):
         self._sheets_retry_timer.stop()
         self._sheets_poll_timer.stop()
         self._finance_auto_sync_timer.stop()
+        self._weather_timer.stop()
         self.hotkeys.unregister()
         self.screen_time.save()
         self.audio.stop_all()
@@ -4617,6 +4731,16 @@ class PetController(QObject):
             "today_points": self.social_stats.today_points(),
             "agenda_rows": agenda_rows,
             "screen_time": self.screen_time.today_summary(now),
+            "weather_summaries": (
+                [w.to_briefing_dict() for w in self._weather_latest.items]
+                if (self._weather_latest is not None and self._weather_latest.ok and self._weather_latest.items)
+                else []
+            ),
+            "weather_status": (
+                self._weather_latest.error
+                if (self._weather_latest is not None and not self._weather_latest.ok and self._weather_latest.error)
+                else "Memuat prakiraan cuaca Open-Meteo..."
+            ),
         }
 
     def _sync_briefing_view(self) -> None:
@@ -4630,8 +4754,11 @@ class PetController(QObject):
             self.briefing_dialog.open_events.connect(self._open_events)
             self.briefing_dialog.open_tasks.connect(self._open_tasks)
             self.briefing_dialog.open_stats.connect(self._open_stats)
+            self.briefing_dialog.open_weather.connect(lambda: self._open_weather(announce=False))
             self.briefing_dialog.open_wrapup.connect(lambda: self._open_wrapup(announce=False))
             self.briefing_dialog.closed.connect(lambda: self._on_dialog_closed("briefing"))
+        if (time.monotonic() - self._last_weather_fetch_t) >= 600.0:
+            self._refresh_weather()
         payload = self._build_briefing_payload()
         self.briefing_dialog.set_data(payload)
         self._sync_dialog_links()
@@ -5086,6 +5213,7 @@ class PetController(QObject):
             "social_stats": (self.social_stats.all(), self.social_stats.tombstones()),
             "local_events": (self.local_events.all(), self.local_events.tombstones()),
             "habits": (self.habits.all(), self.habits.tombstones()),
+            "weather_locations": (self.weather_locations.all(), self.weather_locations.tombstones()),
         }
 
     def _trigger_sheets_sync(self, cfg_override: SheetsSyncConfig | None = None,
@@ -5152,6 +5280,7 @@ class PetController(QObject):
             "social_stats": self.social_stats,
             "local_events": self.local_events,
             "habits": self.habits,
+            "weather_locations": self.weather_locations,
         }
         changed = set(res.local_changed or ())
         for key in changed:
@@ -5173,6 +5302,10 @@ class PetController(QObject):
                 self._sync_events_view()
             if (changed & {"social_stats", "habits"}) and self.stats_dialog is not None:
                 self.stats_dialog.refresh()
+            if "weather_locations" in changed:
+                if self.weather_dialog is not None:
+                    self.weather_dialog.refresh()
+                self._refresh_weather()
             self._sync_briefing_view()
             self._sync_wrapup_view()
 
@@ -5247,6 +5380,8 @@ class PetController(QObject):
             self._open_stats(announce=False)
         elif target == "finance":
             self._open_finance(announce=False)
+        elif target == "weather":
+            self._open_weather(announce=False)
         elif target == "timer":
             self._open_timer()
         elif target == "briefing":
@@ -5729,6 +5864,7 @@ class PetController(QObject):
             self.finance_dialog.sheet_edit_requested.connect(self._on_finance_sheet_edit)
             self.finance_dialog.sheet_delete_requested.connect(self._on_finance_sheet_delete)
             self.finance_dialog.sheet_undo_requested.connect(self._on_finance_sheet_undo)
+            self.finance_dialog.sheet_create_tab_requested.connect(self._on_finance_sheet_create_tab)
             self.finance_dialog.closed.connect(self._on_finance_closed)
             if sheet_on and self._finance_sheet_latest is not None and self._finance_sheet_latest.ok:
                 self.finance_dialog.apply_sheet_month(self._finance_sheet_latest)
@@ -5840,6 +5976,18 @@ class PetController(QObject):
         if not ok and self.finance_dialog is not None:
             self.finance_dialog.on_sheet_op_done(False, "undo", "Cannot undo right now — wait a moment and try again.")
 
+    def _on_finance_sheet_create_tab(self, payload: dict) -> None:
+        cfg = self._finance_sheets_config()
+        if not cfg.is_ready(APP_DIR):
+            if self.finance_dialog is not None:
+                self.finance_dialog.on_sheet_op_done(False, "create_tab", self._finance_sheets_missing_msg(cfg))
+            return
+        if not self.finance_sheets.create_tab(cfg, payload):
+            if self.finance_dialog is not None:
+                self.finance_dialog.on_sheet_op_done(
+                    False, "create_tab", "Another Google Sheets operation is in progress — wait a moment.",
+                )
+
     def _on_finance_sheet_month_loaded(self, data: FinanceSheetMonthData) -> None:
         if data.ok:
             today = date.today()
@@ -5932,7 +6080,67 @@ class PetController(QObject):
         if self.finance_dialog is not None:
             self.finance_dialog.on_sheet_op_done(True, action, res.message or "Synced with Google Sheets!", undo_kind, undo_payload)
             if self.finance_dialog.is_sheet_mode():
-                self.finance_dialog.request_sheet_refresh(silent=True)
+                if action == "create_tab" and payload.get("kind") == "monthly":
+                    target_y = int(payload.get("year") or self.finance_dialog.view_period()[0])
+                    target_m = int(payload.get("month") or self.finance_dialog.view_period()[1])
+                    if (target_y, target_m) != self.finance_dialog.view_period():
+                        self.finance_dialog._activate_month_view(target_y, target_m)
+                    else:
+                        self.finance_dialog.request_sheet_refresh(silent=False)
+                elif action != "create_tab":
+                    self.finance_dialog.request_sheet_refresh(silent=True)
+
+    # -- WEATHER: Multi-Location Forecast (Open-Meteo, bot-wa WMO) ------------
+    def _refresh_weather(self) -> None:
+        locs = self.weather_locations.all()
+        if not locs:
+            return
+        self._last_weather_fetch_t = time.monotonic()
+        if self.weather_dialog is not None and self.weather_dialog.isVisible():
+            self.weather_dialog.set_busy(True)
+        self.weather_worker.fetch(locs)
+
+    def _poll_weather(self) -> None:
+        if not self.sleep_mode:
+            self._refresh_weather()
+
+    def _on_weather_fetch_done(self, res: WeatherFetchResult) -> None:
+        self._weather_latest = res
+        if self.weather_dialog is not None:
+            self.weather_dialog.apply_weather_result(res)
+        self._sync_briefing_view()
+
+    def _on_weather_search_done(self, res: WeatherSearchResult) -> None:
+        if self.weather_dialog is not None:
+            self.weather_dialog.apply_search_result(res)
+
+    def _on_weather_locations_changed(self) -> None:
+        self._refresh_weather()
+        self._sync_briefing_view()
+
+    def _open_weather(self, announce: bool = True) -> None:
+        was_open = self.weather_dialog is not None and self.weather_dialog.isVisible()
+        if self.weather_dialog is None:
+            self.weather_dialog = WeatherDialog(
+                self.weather_locations,
+                on_top=self.on_top,
+                ui_scale=self.ui_scale,
+            )
+            self.weather_dialog.refresh_requested.connect(self._refresh_weather)
+            self.weather_dialog.search_requested.connect(self.weather_worker.search)
+            self.weather_dialog.locations_changed.connect(self._on_weather_locations_changed)
+            self.weather_dialog.open_briefing.connect(lambda: self._open_briefing(announce=False))
+            self.weather_dialog.closed.connect(lambda: self._on_dialog_closed("weather"))
+            if self._weather_latest is not None:
+                self.weather_dialog.apply_weather_result(self._weather_latest)
+        else:
+            self.weather_dialog.refresh()
+        self.weather_dialog.show_near(self.pet.geometry())
+        if (time.monotonic() - self._last_weather_fetch_t) >= 300.0 or self._weather_latest is None:
+            self._refresh_weather()
+        self._sync_sheets_on_window_open()
+        if announce and not was_open and not self._rebuilding_ui:
+            self._say_tuple(self.dialogue.window_open("weather", self._ctx()), ms=4800)
 
     def _open_timer(self) -> None:
         was_open = self.timer_dialog is not None and self.timer_dialog.isVisible()
@@ -5955,9 +6163,9 @@ class PetController(QObject):
     def _visible_dialog_rects(self) -> list[QRect]:
         rects: list[QRect] = []
         for dlg in (self.tasks_dialog, self.notes_dialog, self.events_dialog,
-                    self.stats_dialog, self.finance_dialog, self.timer_dialog,
-                    self.settings_dialog, self.briefing_dialog, self.wrapup_dialog,
-                    self.quick_cmd_dialog):
+                    self.stats_dialog, self.finance_dialog, self.weather_dialog,
+                    self.timer_dialog, self.settings_dialog, self.briefing_dialog,
+                    self.wrapup_dialog, self.quick_cmd_dialog):
             if dlg is not None and dlg.isVisible():
                 rects.append(dlg.geometry())
         return rects
@@ -5980,6 +6188,8 @@ class PetController(QObject):
             self._open_stats()
         elif key == "finance":
             self._open_finance()
+        elif key == "weather":
+            self._open_weather()
         elif key == "timer":
             self._open_timer()
         elif key == "system":
@@ -6237,8 +6447,8 @@ class PetController(QObject):
         # If any panel is open, center Settings over it so it's never buried
         shown = False
         for panel in (self.notes_dialog, self.tasks_dialog, self.events_dialog,
-                      self.stats_dialog, self.finance_dialog, self.timer_dialog,
-                      self.briefing_dialog, self.wrapup_dialog):
+                      self.stats_dialog, self.finance_dialog, self.weather_dialog,
+                      self.timer_dialog, self.briefing_dialog, self.wrapup_dialog):
             if panel is not None and panel.isVisible():
                 self.settings_dialog.show_near(panel.geometry(), prefer_center=True)
                 shown = True
@@ -6281,7 +6491,8 @@ class PetController(QObject):
         try:
             for key, attr in (("events", "events_dialog"), ("tasks", "tasks_dialog"),
                               ("notes", "notes_dialog"), ("stats", "stats_dialog"),
-                              ("finance", "finance_dialog"), ("timer", "timer_dialog")):
+                              ("finance", "finance_dialog"), ("timer", "timer_dialog"),
+                              ("weather", "weather_dialog")):
                 dlg = getattr(self, attr)
                 if key not in enabled_set and dlg is not None and dlg.isVisible():
                     dlg.on_closing()
@@ -6961,6 +7172,7 @@ class PetController(QObject):
                 ("stats_dialog", self._open_stats, False),
                 ("finance_dialog", self._open_finance, True),
                 ("timer_dialog", self._open_timer, False),
+                ("weather_dialog", self._open_weather, False),
                 ("briefing_dialog", lambda: self._open_briefing(announce=False), False),
                 ("wrapup_dialog", lambda: self._open_wrapup(announce=False), False),
                 ("quick_cmd_dialog", self._open_quick_command, False),
@@ -7016,8 +7228,8 @@ class PetController(QObject):
         self._ensure_state_healthy()
         for dlg in (self.tasks_dialog, self.notes_dialog, self.events_dialog,
                     self.stats_dialog, self.finance_dialog, self.timer_dialog,
-                    self.settings_dialog, self.briefing_dialog, self.wrapup_dialog,
-                    self.quick_cmd_dialog):
+                    self.weather_dialog, self.settings_dialog, self.briefing_dialog,
+                    self.wrapup_dialog, self.quick_cmd_dialog):
             if dlg is not None:
                 dlg.set_on_top(on)
 

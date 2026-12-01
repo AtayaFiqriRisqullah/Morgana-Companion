@@ -506,7 +506,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     SwitchListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
-                      title: Text('Sync Tasks, Notes, Stats & Events (2-Way)', style: P5Text.body(13, color: P5Colors.white, bold: true)),
+                      title: Text('Sync Tasks, Notes, Stats, Events & Weather (2-Way)', style: P5Text.body(13, color: P5Colors.white, bold: true)),
                       subtitle: Text('Laptop ↔ Android via Morgana_Sync + WhatsApp deadline tab', style: P5Text.body(11, color: P5Colors.muted)),
                       value: _dataSheetsEnabled,
                       onChanged: (v) => setState(() => _dataSheetsEnabled = v),

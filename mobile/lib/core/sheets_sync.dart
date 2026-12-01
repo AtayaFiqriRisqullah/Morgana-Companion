@@ -149,6 +149,21 @@ List<int> _findEmptyRows(List<List<dynamic>> colRows, int startRow, int endRow, 
   return out;
 }
 
+final RegExp _badTabCharsRe = RegExp(r'[\[\]\*\?:/\\]+');
+
+/// Sanitize a user-provided Google Sheets tab title (returns '' if invalid/empty).
+String sanitizeSheetTabName(String? raw) {
+  var cleaned = (raw ?? '').trim().replaceAll(_badTabCharsRe, '');
+  while (cleaned.startsWith("'")) {
+    cleaned = cleaned.substring(1);
+  }
+  while (cleaned.endsWith("'")) {
+    cleaned = cleaned.substring(0, cleaned.length - 1);
+  }
+  cleaned = cleaned.trim();
+  return cleaned.length > 60 ? cleaned.substring(0, 60).trim() : cleaned;
+}
+
 class FinanceSheetMonthData {
   final bool ok;
   final String tab;
@@ -159,6 +174,7 @@ class FinanceSheetMonthData {
   final List<Map<String, dynamic>> transactions;
   final String syncedAt;
   final String error;
+  final bool missingTab;
 
   const FinanceSheetMonthData({
     required this.ok,
@@ -177,6 +193,7 @@ class FinanceSheetMonthData {
     this.transactions = const [],
     this.syncedAt = '',
     this.error = '',
+    this.missingTab = false,
   });
 }
 
@@ -438,6 +455,24 @@ class GoogleSheetsFinanceClient {
       'https://sheets.googleapis.com/v4/spreadsheets/$sheetId/values/${Uri.encodeComponent(a1Range)}:clear',
     );
     return _http.post(uri, headers: {'Authorization': 'Bearer $token'}).timeout(const Duration(seconds: 12));
+  }
+
+  Future<http.Response> _valuesGetFormula(String token, String sheetId, String a1Range) {
+    final uri = Uri.parse(
+      'https://sheets.googleapis.com/v4/spreadsheets/$sheetId/values/${Uri.encodeComponent(a1Range)}?valueRenderOption=FORMULA',
+    );
+    return _http.get(uri, headers: {'Authorization': 'Bearer $token'}).timeout(const Duration(seconds: 12));
+  }
+
+  Future<http.Response> _valuesBatchClear(String token, String sheetId, List<String> ranges) {
+    final uri = Uri.parse('https://sheets.googleapis.com/v4/spreadsheets/$sheetId/values:batchClear');
+    return _http
+        .post(
+          uri,
+          headers: {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'},
+          body: jsonEncode({'ranges': ranges}),
+        )
+        .timeout(const Duration(seconds: 14));
   }
 
   Future<(String?, List<String>)> _resolveMonthTab(String token, String sheetId, int month) async {
@@ -893,6 +928,7 @@ class GoogleSheetsFinanceClient {
           year: year,
           month: month,
           error: _friendlyError(resp.statusCode, email, tab, avail),
+          missingTab: resp.statusCode == 400,
         );
       }
       final body = jsonDecode(resp.body) as Map<String, dynamic>;
@@ -1485,13 +1521,380 @@ class GoogleSheetsFinanceClient {
     }
     return (true, 'Connected! ${notes.join(' · ')}');
   }
+
+  /// Pick the best existing Monthly Budget tab to duplicate for [targetMonth].
+  /// Prefers the preceding month, avoiding legacy Agustus/September if modern tabs exist.
+  static Map<String, dynamic>? pickTemplateMonthSheet(List<Map<String, dynamic>> sheetsMeta, int targetMonth) {
+    final byNorm = <String, Map<String, dynamic>>{};
+    for (final s in sheetsMeta) {
+      final props = s['properties'] is Map ? Map<String, dynamic>.from(s['properties'] as Map) : <String, dynamic>{};
+      final title = (props['title'] ?? '').toString();
+      if (title.isNotEmpty) byNorm[title.trim().toLowerCase()] = props;
+    }
+    const legacyLow = {'agustus', 'september'};
+    Map<String, dynamic>? fallbackLegacy;
+    for (var step = 1; step <= 12; step++) {
+      final idx = ((targetMonth - 1 - step) % 12 + 12) % 12;
+      final name = kFinanceMonthTabs[idx];
+      final cand = byNorm[name.toLowerCase()];
+      if (cand != null) {
+        if (legacyLow.contains(name.toLowerCase())) {
+          fallbackLegacy ??= cand;
+        } else {
+          return cand;
+        }
+      }
+    }
+    return fallbackLegacy;
+  }
+
+  /// Exact `bot-wa` Monthly Budget headers and SUM/SUMIF formulas for a brand-new tab.
+  static List<Map<String, dynamic>> buildFreshMonthlyTemplateUpdates(String tab, String carryDate) => [
+        {
+          'range': _a1(tab, 'B8:D9'),
+          'values': [
+            ['Source', 'Date', 'Nilai'],
+            ['Sisa Bulanan', carryDate, 0],
+          ],
+        },
+        {
+          'range': _a1(tab, 'G9:H12'),
+          'values': [
+            ['Hasil Akhir', 'Nilai'],
+            ['Pemasukan', '=SUM(D9:D31)'],
+            ['Pengeluaran', '=D35+I35+M35+R35'],
+            ['Sisa Uang', '=H10-H11'],
+          ],
+        },
+        {
+          'range': _a1(tab, 'K9:L12'),
+          'values': [
+            ['Saldo Bank', 'Nilai'],
+            ['Total', '=L11+L12'],
+            ['BNI', '=SUMIF(T10:T31,"*BNI*",V10:V31)-SUMIF(B10:B31,"*BNI*",D10:D31)'],
+            ['Mandiri', '=SUMIF(T10:T31,"*Mandiri*",V10:V31)-SUMIF(B10:B31,"*Mandiri*",D10:D31)'],
+          ],
+        },
+        {
+          'range': _a1(tab, 'T8:V8'),
+          'values': [
+            ['Source', 'Date', 'Nilai'],
+          ],
+        },
+        {
+          'range': _a1(tab, 'B34:D35'),
+          'values': [
+            ['Jajan', 'Date', 'Nilai'],
+            ['Total', '', '=SUM(D36:D1000)'],
+          ],
+        },
+        {
+          'range': _a1(tab, 'G34:I35'),
+          'values': [
+            ['Alat', 'Date', 'Nilai'],
+            ['Total', '', '=SUM(I36:I1000)'],
+          ],
+        },
+        {
+          'range': _a1(tab, 'K34:M35'),
+          'values': [
+            ['Mingguan&Bulanan', 'Date', 'Nilai'],
+            ['Total', '', '=SUM(M36:M1000)'],
+          ],
+        },
+        {
+          'range': _a1(tab, 'P34:R35'),
+          'values': [
+            ['Hiburan', 'Date', 'Nilai'],
+            ['Total', '', '=SUM(R36:R1000)'],
+          ],
+        },
+      ];
+
+  /// Create a new Google Sheets worksheet tab (`kind: 'monthly'` or `'custom'`).
+  ///
+  /// - `'monthly'`: Duplicates the best existing Monthly Budget tab (keeping all styling & formulas),
+  ///   clears ONLY data entry rows (`B10:D31`, `T10:V31`, open-ended `B36:D`, `G36:I`, `K36:M`, `P36:R`),
+  ///   and optionally carries over ending Tunai/BNI/Mandiri balances; falls back to building a
+  ///   brand-new `bot-wa`-compatible Monthly Budget sheet from scratch when no monthly tab exists.
+  /// - `'custom'`: Creates a clean blank worksheet tab with sanitized [tabName].
+  Future<FinanceSheetWriteResult> createFinanceMonthTab({
+    required String rawSheetId,
+    required String keyJson,
+    required int year,
+    required int month,
+    String tabName = '',
+    String kind = 'monthly',
+    bool carryOver = true,
+  }) async {
+    final sheetId = extractSpreadsheetId(rawSheetId);
+    if (sheetId.isEmpty) {
+      return const FinanceSheetWriteResult(ok: false, tab: '', error: 'Spreadsheet ID is not configured.');
+    }
+    final cleanKind = kind.trim().toLowerCase() == 'custom' ? 'custom' : 'monthly';
+    final targetTab = tabName.trim().isNotEmpty ? sanitizeSheetTabName(tabName) : monthTabName(month);
+    if (targetTab.isEmpty) {
+      return const FinanceSheetWriteResult(ok: false, tab: '', error: 'Enter a valid worksheet tab name.');
+    }
+
+    final (token, email, tokErr) = await _getAccessToken(keyJson);
+    if (token == null) return FinanceSheetWriteResult(ok: false, tab: targetTab, error: tokErr);
+
+    try {
+      final metaUri = Uri.parse(
+        'https://sheets.googleapis.com/v4/spreadsheets/$sheetId?fields=sheets.properties(sheetId,title,index)',
+      );
+      final metaResp = await _http.get(metaUri, headers: {'Authorization': 'Bearer $token'}).timeout(const Duration(seconds: 12));
+      if (metaResp.statusCode != 200) {
+        return FinanceSheetWriteResult(
+          ok: false,
+          tab: targetTab,
+          error: _friendlyError(metaResp.statusCode, email, targetTab),
+        );
+      }
+      final metaBody = jsonDecode(metaResp.body) as Map<String, dynamic>;
+      final sheetsMeta = (metaBody['sheets'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      final existingTitles = sheetsMeta
+          .map((s) => ((s['properties'] as Map?)?['title'] ?? '').toString().trim().toLowerCase())
+          .where((t) => t.isNotEmpty)
+          .toSet();
+      if (existingTitles.contains(targetTab.toLowerCase())) {
+        return FinanceSheetWriteResult(
+          ok: false,
+          tab: targetTab,
+          error: "Tab '$targetTab' already exists in this spreadsheet.",
+        );
+      }
+
+      final batchUri = Uri.parse('https://sheets.googleapis.com/v4/spreadsheets/$sheetId:batchUpdate');
+
+      if (cleanKind == 'custom') {
+        final addResp = await _http
+            .post(
+              batchUri,
+              headers: {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'requests': [
+                  {
+                    'addSheet': {
+                      'properties': {'title': targetTab}
+                    }
+                  }
+                ]
+              }),
+            )
+            .timeout(const Duration(seconds: 12));
+        if (addResp.statusCode != 200) {
+          return FinanceSheetWriteResult(
+            ok: false,
+            tab: targetTab,
+            error: _friendlyError(addResp.statusCode, email, targetTab),
+          );
+        }
+        return FinanceSheetWriteResult(
+          ok: true,
+          tab: targetTab,
+          message: "Created blank tab '$targetTab' in Google Sheets!",
+        );
+      }
+
+      final now = DateTime.now();
+      final carryDate = (year == now.year && month == now.month)
+          ? todayIso(now)
+          : '${year.toString().padLeft(4, '0')}-${month.toString().padLeft(2, '0')}-01';
+
+      final template = pickTemplateMonthSheet(sheetsMeta, month);
+      if (template != null && template['sheetId'] != null) {
+        final srcTitle = (template['title'] ?? '').toString();
+        final srcId = (template['sheetId'] as num).toInt();
+        final srcIdx = (template['index'] as num?)?.toInt() ?? (sheetsMeta.length - 1);
+
+        var tunaiBal = 0;
+        var bniBal = 0;
+        var mandiriBal = 0;
+        var d9IsFormula = false;
+
+        try {
+          final valResp = await _batchGet(token, sheetId, [
+            _a1(srcTitle, 'G9:H12'),
+            _a1(srcTitle, 'K9:L12'),
+          ]);
+          if (valResp.statusCode == 200) {
+            final vrs = ((jsonDecode(valResp.body) as Map)['valueRanges'] as List? ?? const []);
+            if (vrs.isNotEmpty) {
+              for (final r in ((vrs[0] as Map)['values'] as List? ?? const [])) {
+                if (r is List && r.length >= 2 && _isNum(r[1]) && r[0].toString().trim().toLowerCase() == 'sisa uang') {
+                  tunaiBal = (r[1] as num).round();
+                }
+              }
+            }
+            if (vrs.length >= 2) {
+              for (final r in ((vrs[1] as Map)['values'] as List? ?? const [])) {
+                if (r is List && r.length >= 2 && _isNum(r[1])) {
+                  final lbl = r[0].toString().trim().toLowerCase();
+                  if (lbl == 'bni') bniBal = (r[1] as num).round();
+                  if (lbl == 'mandiri') mandiriBal = (r[1] as num).round();
+                }
+              }
+            }
+          }
+          final fResp = await _valuesGetFormula(token, sheetId, _a1(srcTitle, 'B9:D9'));
+          if (fResp.statusCode == 200) {
+            final rows = ((jsonDecode(fResp.body) as Map)['values'] as List? ?? const []);
+            if (rows.isNotEmpty && rows[0] is List && (rows[0] as List).length >= 3) {
+              if ((rows[0] as List)[2].toString().trim().startsWith('=')) {
+                d9IsFormula = true;
+              }
+            }
+          }
+        } catch (_) {}
+
+        // 1) Duplicate existing template tab (keeps borders, currency formats, formulas)
+        final dupResp = await _http
+            .post(
+              batchUri,
+              headers: {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'requests': [
+                  {
+                    'duplicateSheet': {
+                      'sourceSheetId': srcId,
+                      'insertSheetIndex': srcIdx + 1,
+                      'newSheetName': targetTab,
+                    }
+                  }
+                ]
+              }),
+            )
+            .timeout(const Duration(seconds: 14));
+        if (dupResp.statusCode != 200) {
+          return FinanceSheetWriteResult(
+            ok: false,
+            tab: targetTab,
+            error: _friendlyError(dupResp.statusCode, email, targetTab),
+          );
+        }
+
+        // 2) Clear ONLY data rows (open-ended ranges safe for any grid rowCount)
+        final clearRanges = <String>[
+          _a1(targetTab, 'B$kIncomeRowStart:D$kIncomeRowEnd'),
+          _a1(targetTab, 'T$kBankRowStart:V$kBankRowEnd'),
+          for (final cols in kFinanceSheetCatCols.values) _a1(targetTab, '${cols.$1}$kExpenseRowStart:${cols.$2}'),
+        ];
+        final clrResp = await _valuesBatchClear(token, sheetId, clearRanges);
+        if (clrResp.statusCode != 200) {
+          return FinanceSheetWriteResult(
+            ok: false,
+            tab: targetTab,
+            error: _friendlyError(clrResp.statusCode, email, targetTab),
+          );
+        }
+
+        // 3) Carry over balances (or reset static Sisa Bulanan to 0)
+        final updates = <Map<String, dynamic>>[];
+        if (!d9IsFormula) {
+          updates.add({
+            'range': _a1(targetTab, 'B9:D9'),
+            'values': [
+              ['Sisa Bulanan', carryDate, carryOver ? tunaiBal : 0],
+            ],
+          });
+        }
+        if (carryOver) {
+          final bankRows = <List<dynamic>>[];
+          if (bniBal != 0) bankRows.add(['BNI (Sisa Bulan Lalu)', carryDate, bniBal]);
+          if (mandiriBal != 0) bankRows.add(['Mandiri (Sisa Bulan Lalu)', carryDate, mandiriBal]);
+          if (bankRows.isNotEmpty) {
+            final endRow = kBankRowStart + bankRows.length - 1;
+            updates.add({
+              'range': _a1(targetTab, 'T$kBankRowStart:V$endRow'),
+              'values': bankRows,
+            });
+          }
+        }
+        if (updates.isNotEmpty) {
+          final upResp = await _valuesBatchUpdate(token, sheetId, updates);
+          if (upResp.statusCode != 200) {
+            return FinanceSheetWriteResult(
+              ok: false,
+              tab: targetTab,
+              error: _friendlyError(upResp.statusCode, email, targetTab),
+            );
+          }
+        }
+
+        final carryNote = carryOver ? ' + saldo dibawa' : ' (saldo mulai 0)';
+        return FinanceSheetWriteResult(
+          ok: true,
+          tab: targetTab,
+          message: "Created tab '$targetTab' from '$srcTitle'$carryNote!",
+        );
+      }
+
+      // Fallback: no existing monthly tab found -> create fresh bot-wa Monthly Budget sheet
+      final addResp = await _http
+          .post(
+            batchUri,
+            headers: {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'requests': [
+                {
+                  'addSheet': {
+                    'properties': {
+                      'title': targetTab,
+                      'gridProperties': {'rowCount': 1000, 'columnCount': 26},
+                    }
+                  }
+                }
+              ]
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (addResp.statusCode != 200) {
+        return FinanceSheetWriteResult(
+          ok: false,
+          tab: targetTab,
+          error: _friendlyError(addResp.statusCode, email, targetTab),
+        );
+      }
+      final upResp = await _valuesBatchUpdate(token, sheetId, buildFreshMonthlyTemplateUpdates(targetTab, carryDate));
+      if (upResp.statusCode != 200) {
+        return FinanceSheetWriteResult(
+          ok: false,
+          tab: targetTab,
+          error: _friendlyError(upResp.statusCode, email, targetTab),
+        );
+      }
+      return FinanceSheetWriteResult(
+        ok: true,
+        tab: targetTab,
+        message: "Created new Monthly Budget tab '$targetTab' (bot-wa ready)!",
+      );
+    } catch (e) {
+      return FinanceSheetWriteResult(
+        ok: false,
+        tab: targetTab,
+        error: 'Create sheet tab failed (${e.runtimeType}).',
+      );
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
 // 2-Way Companion JSON Sync Pure Helpers (100% parity with desktop sheets_sync.py)
 // ---------------------------------------------------------------------------
 const String kCompanionSyncTab = 'Morgana_Sync';
-const List<String> kCompanionSyncStores = ['tasks', 'notes', 'social_stats', 'local_events', 'habits'];
+const List<String> kCompanionSyncStores = [
+  'tasks',
+  'notes',
+  'social_stats',
+  'local_events',
+  'habits',
+  'weather_locations',
+];
 const int kSyncChunkSize = 45000;
 const int kSyncTombstoneMaxAgeMs = 90 * 24 * 60 * 60 * 1000;
 
@@ -1545,6 +1948,12 @@ Map<String, dynamic> normalizeSyncItem(String storeKey, Map<String, dynamic> ite
     if (copy['log_ids'] is! Map) copy['log_ids'] = <String, dynamic>{};
   } else if (storeKey == 'notes') {
     if (copy['tags'] is! List) copy['tags'] = <String>[];
+  } else if (storeKey == 'weather_locations') {
+    final lat = copy['lat'] is num ? (copy['lat'] as num).toDouble() : double.tryParse('${copy['lat']}');
+    final lon = copy['lon'] is num ? (copy['lon'] as num).toDouble() : double.tryParse('${copy['lon']}');
+    if (lat != null && !lat.isNaN) copy['lat'] = double.parse(lat.toStringAsFixed(4));
+    if (lon != null && !lon.isNaN) copy['lon'] = double.parse(lon.toStringAsFixed(4));
+    copy['primary'] = copy['primary'] == true;
   }
   return copy;
 }

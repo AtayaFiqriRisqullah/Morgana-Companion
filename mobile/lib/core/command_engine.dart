@@ -43,8 +43,13 @@ ParsedCommand parseQuickCommand(String raw) {
     return const ParsedCommand(kind: CommandKind.checkBalance, tab: 'finance');
   }
 
+  // Weather check / tab navigation (EN + ID)
+  if (RegExp(r'^/?(weather|cuaca|ramalan|prakiraan(?:\s+cuaca)?)$').hasMatch(low)) {
+    return const ParsedCommand(kind: CommandKind.openTab, tab: 'weather');
+  }
+
   // Open specific tab directly
-  final openM = RegExp(r'^(?:open|buka)\s+(finance|keuangan|tasks?|tugas|notes?|catatan|events?|jadwal|stats?|timer|settings?)$').firstMatch(low);
+  final openM = RegExp(r'^(?:open|buka)\s+(finance|keuangan|tasks?|tugas|notes?|catatan|events?|jadwal|stats?|timer|weather|cuaca|settings?)$').firstMatch(low);
   if (openM != null) {
     final w = openM.group(1)!;
     final tab = (w == 'keuangan' || w == 'finance')
@@ -57,9 +62,11 @@ ParsedCommand parseQuickCommand(String raw) {
                     ? 'events'
                     : w.startsWith('stat')
                         ? 'stats'
-                        : w.startsWith('set')
-                            ? 'settings'
-                            : 'timer';
+                        : (w == 'weather' || w == 'cuaca')
+                            ? 'weather'
+                            : w.startsWith('set')
+                                ? 'settings'
+                                : 'timer';
     return ParsedCommand(kind: CommandKind.openTab, tab: tab);
   }
 

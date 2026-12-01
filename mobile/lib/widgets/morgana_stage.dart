@@ -52,6 +52,7 @@ class _MorganaStageWidgetState extends State<MorganaStageWidget> with TickerProv
     'stats': ('STATS', 'RANK', Icons.star_outline),
     'timer': ('TIMER', 'FOCUS', Icons.timer_outlined),
     'finance': ('FINANCE', 'WALLET', Icons.account_balance_wallet_outlined),
+    'weather': ('WEATHER', 'CUACA', Icons.wb_sunny_outlined),
     'ask': ('ASK', 'CMD/AI', Icons.chat_bubble_outline),
     'settings': ('CONFIG', 'SETUP', Icons.tune),
   };

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../core/app_state.dart';
 import '../core/rupiah.dart';
 import '../core/storage.dart';
+import '../core/weather_service.dart';
 import '../theme/p5_theme.dart';
 import '../widgets/morgana_stage.dart';
 import '../widgets/p5_widgets.dart';
@@ -36,6 +37,112 @@ class _MorganaHomeScreenState extends State<MorganaHomeScreen> {
     _quickAskCtrl.clear();
     final res = await widget.app.runQuickCommand(txt);
     widget.app.notify(res.badge, tone: res.accentRed ? P5ToastTone.warn : P5ToastTone.ok, ms: 1600);
+  }
+
+  Widget _buildMorningWeatherCard(MorganaAppState app) {
+    final items = app.weatherData?.items ?? const <LocationWeather>[];
+    final hasRain = items.any((w) => w.needsUmbrella);
+    final hour = DateTime.now().hour;
+    final cardTitle = (hour >= 4 && hour < 12) ? 'MORNING BRIEFING · CUACA HARI INI' : 'PRAKIRAAN CUACA HARI INI';
+
+    return P5Card(
+      topColor: hasRain ? const Color(0xFF132238) : const Color(0xFF201A12),
+      borderColor: hasRain ? const Color(0xFF4CA8FF) : P5Colors.goldBorder,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  cardTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: P5Text.display(11.5, color: hasRain ? const Color(0xFF7BC4FF) : P5Colors.gold),
+                ),
+              ),
+              const SizedBox(width: 6),
+              P5Button(
+                label: 'WEATHER ▸',
+                variant: hasRain ? P5BtnVariant.primary : P5BtnVariant.gold,
+                height: 24,
+                fontSize: 10,
+                onTap: () => app.navigateTo('weather'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          if (items.isEmpty)
+            Row(
+              children: [
+                const Text('🌤️', style: TextStyle(fontSize: 16)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    app.weatherBusy
+                        ? 'Memuat prakiraan cuaca...'
+                        : 'Ketuk WEATHER untuk melihat cuaca ${app.weatherLocations.primary['name']}.',
+                    style: P5Text.body(12, color: P5Colors.muted),
+                  ),
+                ),
+              ],
+            )
+          else ...[
+            for (final w in items.take(3))
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: InkWell(
+                  onTap: () => app.navigateTo('weather'),
+                  child: Row(
+                    children: [
+                      Text(w.todayIcon, style: const TextStyle(fontSize: 16)),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          '${w.primary ? '★ ' : ''}${w.name}: ${w.todayDesc}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: P5Text.body(12.5, color: P5Colors.white, bold: w.primary),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        (w.todayMin != null && w.todayMax != null)
+                            ? '${w.todayMin}–${w.todayMax}°C'
+                            : (w.currentTemp != null ? '${w.currentTemp}°C' : '--'),
+                        style: P5Text.display(11.5, color: P5Colors.goldFg),
+                      ),
+                      if (w.todayRainProb != null) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          '${w.needsUmbrella ? '☔' : '💧'}${w.todayRainProb}%',
+                          style: P5Text.display(
+                            11,
+                            color: w.needsUmbrella ? const Color(0xFF7BC4FF) : P5Colors.muted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            if (items.length > 3)
+              Text(
+                '+${items.length - 3} lokasi lainnya · ketuk WEATHER',
+                style: P5Text.body(11, color: P5Colors.dim),
+              ),
+            if (hasRain)
+              Padding(
+                padding: const EdgeInsets.only(top: 3),
+                child: Text(
+                  '☔ Ada peluang hujan ≥50% hari ini — jangan lupa bawa payung!',
+                  style: P5Text.body(11.5, color: const Color(0xFF7BC4FF), bold: true),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
   }
 
   @override
@@ -156,7 +263,11 @@ class _MorganaHomeScreenState extends State<MorganaHomeScreen> {
                     ),
                   ),
                 ),
-                const SizedBox(height: 14),
+                const SizedBox(height: 12),
+
+                // Morning Briefing & Multi-Location Weather Card
+                _buildMorningWeatherCard(app),
+                const SizedBox(height: 12),
 
                 // Quick Command / Ask Spotlight bar right from Home
                 Row(
@@ -166,7 +277,7 @@ class _MorganaHomeScreenState extends State<MorganaHomeScreen> {
                         controller: _quickAskCtrl,
                         style: P5Text.body(14, color: P5Colors.white),
                         decoration: const InputDecoration(
-                          hintText: 'Quick command: saldo · task ... · sleep · bangun',
+                          hintText: 'Quick command: cuaca · saldo · task ... · sleep',
                           prefixIcon: Icon(Icons.bolt, color: P5Colors.gold, size: 18),
                         ),
                         onSubmitted: (_) => _submitQuickAsk(),

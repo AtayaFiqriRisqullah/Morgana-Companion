@@ -367,6 +367,12 @@ class ContextualDialogue:
                 ("Checking your cash flow? Smart—Phantom Thieves always count their yen!", "wink", "fumu"),
             ])
 
+        if kind == "weather":
+            return self._pick("open_weather", [
+                ("Checking the skies? Always smart to know if you need an umbrella!", "wink", "fumu"),
+                ("Weather radar's up! Pick your cities and let's see today's forecast.", "smug", "sateto"),
+            ])
+
         if kind == "timer":
             if ctx.get("focus_running"):
                 rem = ctx.get("focus_rem", "")
@@ -636,6 +642,29 @@ def build_daily_briefing(ctx: dict) -> dict:
     if habits_total:
         bits.append(f"{habits_done}/{habits_total} daily habits")
 
+    # Primary location weather snippet for spoken briefing & umbrella tip
+    weather_list = [w for w in (ctx.get("weather_summaries") or ()) if isinstance(w, dict)]
+    weather_spoken = ""
+    rainy_city = ""
+    rainy_pct = 0
+    if weather_list:
+        pw = weather_list[0]
+        w_name = str(pw.get("name") or "").strip()
+        w_desc = str(pw.get("today_desc") or pw.get("current_desc") or "").strip().lower()
+        w_min = pw.get("today_min")
+        w_max = pw.get("today_max")
+        w_rain = pw.get("today_rain_prob")
+        if w_name and w_desc:
+            temp_bit = f" {w_min}–{w_max}°C" if (w_min is not None and w_max is not None) else ""
+            rain_bit = f", hujan {w_rain}%" if w_rain is not None else ""
+            weather_spoken = f" Cuaca {w_name}: {w_desc}{temp_bit}{rain_bit}."
+        for w in weather_list:
+            rp = w.get("today_rain_prob")
+            if isinstance(rp, (int, float)) and int(rp) >= 50:
+                rainy_city = str(w.get("name") or "")
+                rainy_pct = int(rp)
+                break
+
     if overdue:
         emotion, voice = "worried", "taihen"
         spoken = (f"{headline.split('—')[0].strip()} Watch out: you have {', '.join(bits)}—"
@@ -652,6 +681,11 @@ def build_daily_briefing(ctx: dict) -> dict:
         emotion, voice = "wink", ("ohayou" if 4 <= hour < 12 else "choushi")
         spoken = (f"Clear board today! Confidant Rank {conf_lv}/{conf_max}—"
                   f"great chance to build a custom habit or train your {lowest_stat}!")
+
+    if weather_spoken:
+        spoken += weather_spoken
+        if rainy_city:
+            spoken += f" Bawa payung di {rainy_city}!"
 
     # Build personalized Confidant Advice inside the Briefing panel
     if overdue:
@@ -671,6 +705,9 @@ def build_daily_briefing(ctx: dict) -> dict:
     else:
         advice = (f"Your {lowest_stat} is currently trailing your other stats. "
                   f"Add a custom Daily Habit or finish a Focus session today to earn automatic Social Stat points!")
+
+    if rainy_city:
+        advice += f" ☔ Peluang hujan {rainy_pct}% di {rainy_city} — jangan lupa bawa payung!"
 
     return {
         "period": period,

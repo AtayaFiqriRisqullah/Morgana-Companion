@@ -13,6 +13,7 @@ import 'settings_screen.dart';
 import 'stats_screen.dart';
 import 'tasks_screen.dart';
 import 'timer_screen.dart';
+import 'weather_screen.dart';
 
 /// Root Persona 5 Royal Android navigation shell with floating toast overlay
 /// and compact 5-slot bottom bar (MORGANA | FINANCE | TASKS | NOTES | MORE).
@@ -62,6 +63,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         return StatsScreen(app: app);
       case 'timer':
         return TimerScreen(app: app);
+      case 'weather':
+        return WeatherScreen(app: app);
       case 'ask':
         return AskScreen(app: app);
       case 'settings':
@@ -117,6 +120,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   childAspectRatio: 2.0,
                   children: [
                     for (final item in const [
+                      ('weather', 'WEATHER', Icons.wb_sunny_outlined),
                       ('events', 'EVENTS', Icons.event_note),
                       ('stats', 'STATS', Icons.star),
                       ('timer', 'TIMER', Icons.timer),
@@ -129,33 +133,34 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                         active: app.activeTab == item.$1,
                         activeVariant: P5BtnVariant.primary,
                         height: 44,
-                        fontSize: 12,
+                        fontSize: 11.5,
                         onTap: () {
                           Navigator.pop(ctx);
                           app.audio.playSfx('select');
                           app.navigateTo(item.$1);
                         },
                       ),
-                    P5Button(
-                      label: app.overlayRunning ? 'HIDE BUBBLE' : 'BUBBLE',
-                      icon: Icons.bubble_chart,
-                      variant: app.overlayRunning ? P5BtnVariant.mint : P5BtnVariant.gold,
-                      height: 44,
-                      fontSize: 11.5,
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        app.setFloatingBubbleEnabled(!app.overlayRunning);
-                      },
-                    ),
                   ],
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
+                P5Button(
+                  label: app.overlayRunning ? 'HIDE FLOATING BUBBLE' : 'SHOW FLOATING BUBBLE',
+                  icon: Icons.bubble_chart,
+                  variant: app.overlayRunning ? P5BtnVariant.mint : P5BtnVariant.soft,
+                  height: 38,
+                  fontSize: 11.5,
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    app.setFloatingBubbleEnabled(!app.overlayRunning);
+                  },
+                ),
+                const SizedBox(height: 8),
                 P5Button(
                   label: app.sleepMode ? "I'M AWAKE! (EXIT SLEEP MODE)" : "SLEEP MODE (I'M GOING TO SLEEP)",
                   icon: app.sleepMode ? Icons.wb_sunny_outlined : Icons.bedtime_outlined,
                   variant: app.sleepMode ? P5BtnVariant.mint : P5BtnVariant.gold,
-                  height: 42,
-                  fontSize: 12,
+                  height: 40,
+                  fontSize: 11.5,
                   onTap: () {
                     Navigator.pop(ctx);
                     app.setSleepMode(!app.sleepMode);
@@ -184,7 +189,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           );
         }
 
-        final isMoreActive = const {'events', 'stats', 'timer', 'ask', 'settings'}.contains(app.activeTab);
+        final isMoreActive = const {'weather', 'events', 'stats', 'timer', 'ask', 'settings'}.contains(app.activeTab);
 
         return Scaffold(
           backgroundColor: P5Colors.bg,

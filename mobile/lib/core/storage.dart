@@ -13,6 +13,7 @@ const List<String> kRadialTabKeys = [
   'stats',
   'timer',
   'finance',
+  'weather',
   'ask',
   'settings',
 ];
@@ -1484,7 +1485,220 @@ class HabitStore {
 }
 
 // ---------------------------------------------------------------------------
-// 7. SETTINGS STORE
+// 7. WEATHER LOCATION STORE (Multi-location cities synced via Morgana_Sync)
+// ---------------------------------------------------------------------------
+class WeatherLocationStore {
+  static const int maxLocations = 10;
+  static const Map<String, dynamic> defaultCity = {
+    'name': 'Yogyakarta',
+    'region': 'DI Yogyakarta, Indonesia',
+    'lat': -7.7956,
+    'lon': 110.3695,
+  };
+
+  final File file;
+  List<Map<String, dynamic>> _items = [];
+  Map<String, String> _tombstones = {};
+  void Function()? onMutated;
+
+  WeatherLocationStore(this.file);
+
+  static Map<String, dynamic>? _normalizeEntry(Map<String, dynamic> raw) {
+    final name = (raw['name'] ?? '').toString().trim();
+    final lat = raw['lat'] is num ? (raw['lat'] as num).toDouble() : double.tryParse('${raw['lat']}');
+    final lon = raw['lon'] is num ? (raw['lon'] as num).toDouble() : double.tryParse('${raw['lon']}');
+    if (name.isEmpty || lat == null || lon == null || lat.isNaN || lon.isNaN) return null;
+    final ts = (raw['created'] ?? nowIso()).toString();
+    return {
+      'id': (raw['id'] ?? _newId(10)).toString(),
+      'name': name.length > 60 ? name.substring(0, 60) : name,
+      'region': (raw['region'] ?? '').toString().trim().length > 80
+          ? (raw['region'] ?? '').toString().trim().substring(0, 80)
+          : (raw['region'] ?? '').toString().trim(),
+      'lat': double.parse(lat.toStringAsFixed(4)),
+      'lon': double.parse(lon.toStringAsFixed(4)),
+      'primary': raw['primary'] == true,
+      'created': ts,
+      'updated_at': (raw['updated_at'] ?? ts).toString(),
+    };
+  }
+
+  void _ensurePrimaryInvariant() {
+    if (_items.isEmpty) {
+      final ts = nowIso();
+      _items.add({
+        'id': 'loc_yogyakarta',
+        'name': defaultCity['name'],
+        'region': defaultCity['region'],
+        'lat': defaultCity['lat'],
+        'lon': defaultCity['lon'],
+        'primary': true,
+        'created': ts,
+        'updated_at': ts,
+      });
+      return;
+    }
+    var seen = false;
+    for (final item in _items) {
+      if (item['primary'] == true) {
+        if (!seen) {
+          seen = true;
+        } else {
+          item['primary'] = false;
+        }
+      }
+    }
+    if (!seen) _items.first['primary'] = true;
+  }
+
+  Future<void> load() async {
+    _items = [];
+    _tombstones = {};
+    final existed = await file.exists();
+    final raw = await readJsonSafe(file);
+    final list = raw is Map ? raw['items'] : raw;
+    if (list is List) {
+      for (final e in list) {
+        if (e is Map) {
+          final clean = _normalizeEntry(Map<String, dynamic>.from(e));
+          if (clean != null) _items.add(clean);
+        }
+      }
+    }
+    _tombstones = _readTombstonesFromRaw(raw);
+    if (_items.length > maxLocations) _items = _items.sublist(0, maxLocations);
+    final beforeEmpty = _items.isEmpty;
+    _ensurePrimaryInvariant();
+    if (!existed || beforeEmpty) {
+      await save(emit: false);
+    }
+  }
+
+  Future<bool> save({bool emit = true}) async {
+    _ensurePrimaryInvariant();
+    _tombstones = _pruneTombstoneMap(_tombstones);
+    final payload = <String, dynamic>{'version': 1, 'items': _items};
+    if (_tombstones.isNotEmpty) payload['tombstones'] = _tombstones;
+    final ok = await writeJsonAtomic(file, payload);
+    if (ok && emit) onMutated?.call();
+    return ok;
+  }
+
+  Future<bool> replaceSynced(List<Map<String, dynamic>> items, Map<String, String> tombstones) {
+    final cleaned = <Map<String, dynamic>>[];
+    for (final e in items) {
+      final norm = _normalizeEntry(Map<String, dynamic>.from(e));
+      if (norm != null) cleaned.add(norm);
+      if (cleaned.length >= maxLocations) break;
+    }
+    _items = cleaned;
+    _tombstones = _pruneTombstoneMap(Map<String, String>.from(tombstones));
+    _ensurePrimaryInvariant();
+    return save(emit: false);
+  }
+
+  Map<String, String> tombstones() {
+    _tombstones = _pruneTombstoneMap(_tombstones);
+    return Map<String, String>.from(_tombstones);
+  }
+
+  List<Map<String, dynamic>> all() {
+    final copy = _items.map((e) => Map<String, dynamic>.from(e)).toList();
+    copy.sort((a, b) => (a['primary'] == true ? 0 : 1).compareTo(b['primary'] == true ? 0 : 1));
+    return copy;
+  }
+
+  Map<String, dynamic> get primary {
+    for (final it in _items) {
+      if (it['primary'] == true) return Map<String, dynamic>.from(it);
+    }
+    _ensurePrimaryInvariant();
+    return Map<String, dynamic>.from(_items.first);
+  }
+
+  Future<(Map<String, dynamic>?, String)> addLocation({
+    required String name,
+    String region = '',
+    required double lat,
+    required double lon,
+    bool makePrimary = false,
+  }) async {
+    final cleanName = name.trim();
+    if (cleanName.isEmpty) return (null, 'Location name cannot be empty.');
+    final rLat = double.parse(lat.toStringAsFixed(4));
+    final rLon = double.parse(lon.toStringAsFixed(4));
+    for (final existing in _items) {
+      final eLat = (existing['lat'] as num).toDouble();
+      final eLon = (existing['lon'] as num).toDouble();
+      if ((eLat - rLat).abs() < 0.03 && (eLon - rLon).abs() < 0.03) {
+        return (null, "'${existing['name']}' is already saved.");
+      }
+      if ((existing['name'] ?? '').toString().trim().toLowerCase() == cleanName.toLowerCase() &&
+          (existing['region'] ?? '').toString().trim().toLowerCase() == region.trim().toLowerCase()) {
+        return (null, "'$cleanName' is already saved.");
+      }
+    }
+    if (_items.length >= maxLocations) {
+      return (null, 'Maximum $maxLocations saved locations reached. Remove one first.');
+    }
+    final ts = nowIso();
+    if (makePrimary) {
+      for (final it in _items) {
+        if (it['primary'] == true) {
+          it['primary'] = false;
+          it['updated_at'] = ts;
+        }
+      }
+    }
+    final entry = <String, dynamic>{
+      'id': 'loc_${_newId(10)}',
+      'name': cleanName.length > 60 ? cleanName.substring(0, 60) : cleanName,
+      'region': region.trim().length > 80 ? region.trim().substring(0, 80) : region.trim(),
+      'lat': rLat,
+      'lon': rLon,
+      'primary': makePrimary || _items.isEmpty,
+      'created': ts,
+      'updated_at': ts,
+    };
+    _items.add(entry);
+    await save();
+    return (Map<String, dynamic>.from(entry), '');
+  }
+
+  Future<bool> setPrimary(String id) async {
+    if (!_items.any((e) => e['id'] == id)) return false;
+    final ts = nowIso();
+    for (final it in _items) {
+      final want = it['id'] == id;
+      if ((it['primary'] == true) != want) {
+        it['primary'] = want;
+        it['updated_at'] = ts;
+      }
+    }
+    await save();
+    return true;
+  }
+
+  Future<(Map<String, dynamic>?, String)> removeLocation(String id) async {
+    if (_items.length <= 1) {
+      return (null, 'Keep at least 1 weather location saved.');
+    }
+    final idx = _items.indexWhere((e) => e['id'] == id);
+    if (idx < 0) return (null, 'Location not found.');
+    final removed = Map<String, dynamic>.from(_items.removeAt(idx));
+    final ts = nowIso();
+    _tombstones[id] = ts;
+    if (removed['primary'] == true && _items.isNotEmpty) {
+      _items.first['primary'] = true;
+      _items.first['updated_at'] = ts;
+    }
+    await save();
+    return (removed, '');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8. SETTINGS STORE
 // ---------------------------------------------------------------------------
 Map<String, dynamic> defaultSettings() => {
       'bedtime': '23:00',
@@ -1510,6 +1724,7 @@ Map<String, dynamic> defaultSettings() => {
       'finance_sheets_enabled': false,
       'data_sheets_enabled': false,
       'companion_sheets_migrated': true,
+      'weather_tab_migrated': true,
       'sheets_sync_id': '',
       'sheets_sync_tab': 'Morgana',
       'sheets_key_name': '',
@@ -1537,6 +1752,22 @@ class SettingsStore {
           migrated = true;
         }
         data['companion_sheets_migrated'] = true;
+      }
+      // One-time upgrade: add 'weather' tab to existing users' radial menu tabs
+      if (!raw.containsKey('weather_tab_migrated')) {
+        final rawTabs = data['enabled_tabs'];
+        if (rawTabs is List && !rawTabs.contains('weather')) {
+          final updated = List<String>.from(rawTabs.map((e) => e.toString()));
+          final finIdx = updated.indexOf('finance');
+          if (finIdx >= 0) {
+            updated.insert(finIdx + 1, 'weather');
+          } else {
+            updated.add('weather');
+          }
+          data['enabled_tabs'] = updated;
+          migrated = true;
+        }
+        data['weather_tab_migrated'] = true;
       }
     }
     final tabs = data['enabled_tabs'];

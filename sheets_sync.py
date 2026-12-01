@@ -26,7 +26,9 @@ from pathlib import Path
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 DEFAULT_SHEETS_TAB = "Morgana"
 COMPANION_SYNC_TAB = "Morgana_Sync"
-COMPANION_SYNC_STORES: tuple[str, ...] = ("tasks", "notes", "social_stats", "local_events", "habits")
+COMPANION_SYNC_STORES: tuple[str, ...] = (
+    "tasks", "notes", "social_stats", "local_events", "habits", "weather_locations",
+)
 COMPANION_SYNC_HEADERS: tuple[str, ...] = ("store", "updated_at", "count", "payload_0")
 SYNC_CHUNK_SIZE = 45000
 SYNC_TOMBSTONE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000
@@ -442,6 +444,7 @@ class FinanceSheetMonthData:
     transactions: list[dict] = field(default_factory=list)
     synced_at: str = ""
     available_tabs: list[str] = field(default_factory=list)
+    missing_tab: bool = False
     error: str = ""
 
 
@@ -659,6 +662,7 @@ def fetch_finance_month_from_sheets(
                     return FinanceSheetMonthData(
                         ok=False, tab=tab, year=int(year), month=int(month),
                         available_tabs=avail_tabs,
+                        missing_tab=True,
                         error=_friendly_finance_http_error(exc, client_email, tab, avail=avail_tabs),
                     )
             else:
@@ -1600,8 +1604,324 @@ def update_finance_tx_in_sheets(
             _close_service(service)
 
 
+def sanitize_sheet_tab_name(raw: str | None) -> str:
+    """Sanitize a user-provided worksheet tab name (returns '' if invalid/empty)."""
+    cleaned = _BAD_TAB_CHARS_RE.sub("", (raw or "").strip()).strip("'")
+    return cleaned[:60].strip()
+
+
+def _pick_template_month_sheet(
+    sheets_meta: list[dict],
+    target_month: int,
+) -> dict | None:
+    """Pick the best existing Monthly Budget tab to duplicate for `target_month`.
+
+    Prefers the immediately preceding month (e.g. November -> Desember), avoiding
+    legacy August/September formats whenever a modern (Oktober+) sheet exists.
+    """
+    by_norm: dict[str, dict] = {}
+    for s in sheets_meta or ():
+        props = s.get("properties") or {}
+        title = str(props.get("title") or "")
+        if title:
+            by_norm[title.strip().lower()] = props
+
+    # Walk backward from previous month across all 12 months
+    order: list[str] = []
+    for step in range(1, 13):
+        idx = (int(target_month) - 1 - step) % 12
+        order.append(FINANCE_MONTH_TABS[idx])
+
+    legacy_low = {"agustus", "september"}
+    fallback_legacy: dict | None = None
+    for name in order:
+        cand = by_norm.get(name.lower())
+        if cand is not None:
+            if name.lower() in legacy_low:
+                if fallback_legacy is None:
+                    fallback_legacy = cand
+            else:
+                return cand
+    return fallback_legacy
+
+
+def _build_fresh_monthly_template_updates(tab: str, carry_date: str) -> list[dict]:
+    """Build exact `bot-wa` Monthly Budget headers & SUM/SUMIF formulas for a brand-new tab."""
+    return [
+        {
+            "range": _a1_range(tab, "B8:D9"),
+            "values": [
+                ["Source", "Date", "Nilai"],
+                ["Sisa Bulanan", carry_date, 0],
+            ],
+        },
+        {
+            "range": _a1_range(tab, "G9:H12"),
+            "values": [
+                ["Hasil Akhir", "Nilai"],
+                ["Pemasukan", "=SUM(D9:D31)"],
+                ["Pengeluaran", "=D35+I35+M35+R35"],
+                ["Sisa Uang", "=H10-H11"],
+            ],
+        },
+        {
+            "range": _a1_range(tab, "K9:L12"),
+            "values": [
+                ["Saldo Bank", "Nilai"],
+                ["Total", "=L11+L12"],
+                ["BNI", '=SUMIF(T10:T31,"*BNI*",V10:V31)-SUMIF(B10:B31,"*BNI*",D10:D31)'],
+                ["Mandiri", '=SUMIF(T10:T31,"*Mandiri*",V10:V31)-SUMIF(B10:B31,"*Mandiri*",D10:D31)'],
+            ],
+        },
+        {
+            "range": _a1_range(tab, "T8:V8"),
+            "values": [["Source", "Date", "Nilai"]],
+        },
+        {
+            "range": _a1_range(tab, "B34:D35"),
+            "values": [
+                ["Jajan", "Date", "Nilai"],
+                ["Total", "", "=SUM(D36:D1000)"],
+            ],
+        },
+        {
+            "range": _a1_range(tab, "G34:I35"),
+            "values": [
+                ["Alat", "Date", "Nilai"],
+                ["Total", "", "=SUM(I36:I1000)"],
+            ],
+        },
+        {
+            "range": _a1_range(tab, "K34:M35"),
+            "values": [
+                ["Mingguan&Bulanan", "Date", "Nilai"],
+                ["Total", "", "=SUM(M36:M1000)"],
+            ],
+        },
+        {
+            "range": _a1_range(tab, "P34:R35"),
+            "values": [
+                ["Hiburan", "Date", "Nilai"],
+                ["Total", "", "=SUM(R36:R1000)"],
+            ],
+        },
+    ]
+
+
+def create_finance_month_tab_in_sheets(
+    cfg: SheetsSyncConfig,
+    base_dir: Path,
+    year: int,
+    month: int,
+    *,
+    tab_name: str = "",
+    kind: str = "monthly",
+    carry_over: bool = True,
+    timeout: float = 15.0,
+) -> FinanceSheetWriteResult:
+    """Create a new Google Sheets worksheet tab (bot-wa Monthly Budget or custom blank tab).
+
+    * `kind == "monthly"`: Duplicates the best existing Monthly Budget tab (preserving
+      formatting, borders, currency styles, and all formulas), clears transaction rows,
+      and optionally carries over ending Tunai/BNI/Mandiri balances; if no monthly tab
+      exists yet, builds a complete bot-wa compatible Monthly Budget sheet from scratch.
+    * `kind == "custom"`: Creates a clean blank worksheet with the sanitized `tab_name`.
+    """
+    sheet_id = cfg.normalized_sheet_id()
+    if not sheet_id:
+        return FinanceSheetWriteResult(ok=False, error="Spreadsheet ID is not configured.")
+    key_file = cfg.resolve_key_file(base_dir)
+    if key_file is None:
+        return FinanceSheetWriteResult(ok=False, error="Service Account JSON key file not found.")
+
+    clean_kind = "custom" if str(kind or "").strip().lower() == "custom" else "monthly"
+    target_tab = sanitize_sheet_tab_name(tab_name) if tab_name else month_tab_name(month)
+    if not target_tab:
+        return FinanceSheetWriteResult(ok=False, error="Enter a valid worksheet tab name.")
+
+    service, client_email, HttpError, err = _build_service(key_file, timeout=timeout)
+    if err or service is None:
+        return FinanceSheetWriteResult(ok=False, tab=target_tab, error=err)
+
+    with _FINANCE_WRITE_LOCK:
+        try:
+            meta = service.spreadsheets().get(
+                spreadsheetId=sheet_id,
+                fields="sheets.properties(sheetId,title,index)",
+            ).execute()
+            sheets_meta = meta.get("sheets") or []
+            existing_titles = {
+                str((s.get("properties") or {}).get("title") or "").strip().lower()
+                for s in sheets_meta
+            }
+            if target_tab.lower() in existing_titles:
+                return FinanceSheetWriteResult(
+                    ok=False,
+                    tab=target_tab,
+                    error=f"Tab '{target_tab}' already exists in this spreadsheet.",
+                )
+
+            if clean_kind == "custom":
+                service.spreadsheets().batchUpdate(
+                    spreadsheetId=sheet_id,
+                    body={"requests": [{"addSheet": {"properties": {"title": target_tab}}}]},
+                ).execute()
+                return FinanceSheetWriteResult(
+                    ok=True,
+                    tab=target_tab,
+                    message=f"Created blank tab '{target_tab}' in Google Sheets!",
+                )
+
+            today = date.today()
+            if int(year) == today.year and int(month) == today.month:
+                carry_date = today.isoformat()
+            else:
+                carry_date = f"{int(year):04d}-{int(month):02d}-01"
+
+            template = _pick_template_month_sheet(sheets_meta, month)
+            if template is not None and template.get("sheetId") is not None:
+                src_title = str(template.get("title") or "")
+                src_id = int(template["sheetId"])
+                src_idx = int(template.get("index", len(sheets_meta) - 1))
+
+                # Read ending balances & inspect row 9 formula on source tab BEFORE duplicating
+                tunai_bal = 0
+                bni_bal = 0
+                mandiri_bal = 0
+                d9_is_formula = False
+                try:
+                    val_resp = service.spreadsheets().values().batchGet(
+                        spreadsheetId=sheet_id,
+                        ranges=[
+                            _a1_range(src_title, FINANCE_SUMMARY_RANGE),
+                            _a1_range(src_title, FINANCE_BANK_BAL_RANGE),
+                        ],
+                        valueRenderOption="UNFORMATTED_VALUE",
+                    ).execute()
+                    vrs = val_resp.get("valueRanges") or []
+                    if len(vrs) >= 1:
+                        for row in (vrs[0].get("values") or []):
+                            if len(row) >= 2 and _is_number(row[1]) and str(row[0]).strip().lower() == "sisa uang":
+                                tunai_bal = int(round(float(row[1])))
+                    if len(vrs) >= 2:
+                        for row in (vrs[1].get("values") or []):
+                            if len(row) >= 2 and _is_number(row[1]):
+                                lbl = str(row[0]).strip().lower()
+                                if lbl == "bni":
+                                    bni_bal = int(round(float(row[1])))
+                                elif lbl == "mandiri":
+                                    mandiri_bal = int(round(float(row[1])))
+                    f_resp = service.spreadsheets().values().get(
+                        spreadsheetId=sheet_id,
+                        range=_a1_range(src_title, "B9:D9"),
+                        valueRenderOption="FORMULA",
+                    ).execute()
+                    f_rows = f_resp.get("values") or []
+                    if f_rows and len(f_rows[0]) >= 3 and str(f_rows[0][2]).strip().startswith("="):
+                        d9_is_formula = True
+                except Exception:
+                    pass
+
+                # 1) Duplicate template sheet (keeps 100% of formatting, currency & formulas)
+                service.spreadsheets().batchUpdate(
+                    spreadsheetId=sheet_id,
+                    body={
+                        "requests": [{
+                            "duplicateSheet": {
+                                "sourceSheetId": src_id,
+                                "insertSheetIndex": src_idx + 1,
+                                "newSheetName": target_tab,
+                            },
+                        }],
+                    },
+                ).execute()
+
+                # 2) Clear ONLY transaction entry rows (open-ended ranges safe for any grid size)
+                clear_ranges = [
+                    _a1_range(target_tab, f"B{FINANCE_INCOME_ROW_START}:D{FINANCE_INCOME_ROW_END}"),
+                    _a1_range(target_tab, f"T{FINANCE_BANK_ROW_START}:V{FINANCE_BANK_ROW_END}"),
+                ]
+                for col_a, col_c in FINANCE_SHEET_CAT_COLS.values():
+                    clear_ranges.append(_a1_range(target_tab, f"{col_a}{FINANCE_EXPENSE_ROW_START}:{col_c}"))
+                service.spreadsheets().values().batchClear(
+                    spreadsheetId=sheet_id,
+                    body={"ranges": clear_ranges},
+                ).execute()
+
+                # 3) Write carryover balances (or reset static Sisa Bulanan to 0 if carry_over=False)
+                updates: list[dict] = []
+                if not d9_is_formula:
+                    updates.append({
+                        "range": _a1_range(target_tab, "B9:D9"),
+                        "values": [["Sisa Bulanan", carry_date, tunai_bal if carry_over else 0]],
+                    })
+                if carry_over:
+                    bank_carry_rows: list[list] = []
+                    if bni_bal != 0:
+                        bank_carry_rows.append(["BNI (Sisa Bulan Lalu)", carry_date, bni_bal])
+                    if mandiri_bal != 0:
+                        bank_carry_rows.append(["Mandiri (Sisa Bulan Lalu)", carry_date, mandiri_bal])
+                    if bank_carry_rows:
+                        end_row = FINANCE_BANK_ROW_START + len(bank_carry_rows) - 1
+                        updates.append({
+                            "range": _a1_range(target_tab, f"T{FINANCE_BANK_ROW_START}:V{end_row}"),
+                            "values": bank_carry_rows,
+                        })
+                if updates:
+                    service.spreadsheets().values().batchUpdate(
+                        spreadsheetId=sheet_id,
+                        body={"valueInputOption": "USER_ENTERED", "data": updates},
+                    ).execute()
+
+                carry_note = " + saldo dibawa" if carry_over else " (saldo mulai 0)"
+                return FinanceSheetWriteResult(
+                    ok=True,
+                    tab=target_tab,
+                    message=f"Created tab '{target_tab}' from '{src_title}'{carry_note}!",
+                )
+
+            # Fallback: no existing monthly tab found -> create fresh bot-wa Monthly Budget sheet
+            service.spreadsheets().batchUpdate(
+                spreadsheetId=sheet_id,
+                body={
+                    "requests": [{
+                        "addSheet": {
+                            "properties": {
+                                "title": target_tab,
+                                "gridProperties": {"rowCount": 1000, "columnCount": 26},
+                            },
+                        },
+                    }],
+                },
+            ).execute()
+            service.spreadsheets().values().batchUpdate(
+                spreadsheetId=sheet_id,
+                body={
+                    "valueInputOption": "USER_ENTERED",
+                    "data": _build_fresh_monthly_template_updates(target_tab, carry_date),
+                },
+            ).execute()
+            return FinanceSheetWriteResult(
+                ok=True,
+                tab=target_tab,
+                message=f"Created fresh Monthly Budget tab '{target_tab}' (bot-wa ready)!",
+            )
+        except HttpError as exc:
+            return FinanceSheetWriteResult(
+                ok=False, tab=target_tab, error=_friendly_finance_http_error(exc, client_email, target_tab),
+            )
+        except TimeoutError:
+            return FinanceSheetWriteResult(ok=False, tab=target_tab, error="Google Sheets tab creation timed out.")
+        except Exception as exc:
+            return FinanceSheetWriteResult(
+                ok=False, tab=target_tab, error=f"Failed to create tab ({type(exc).__name__}).",
+            )
+        finally:
+            _close_service(service)
+
+
 # ---------------------------------------------------------------------------
-# 2-Way Companion JSON Sync (`Morgana_Sync` tab — Tasks, Notes, Stats, Events, Habits)
+# 2-Way Companion JSON Sync (`Morgana_Sync` tab — Tasks, Notes, Stats, Events, Habits, Weather)
 # ---------------------------------------------------------------------------
 _COMPANION_SYNC_LOCK = threading.RLock()
 
@@ -1661,6 +1981,15 @@ def normalize_sync_item(store_key: str, item: dict) -> dict:
     elif store_key == "notes":
         if not isinstance(copy.get("tags"), list):
             copy["tags"] = []
+    elif store_key == "weather_locations":
+        copy["name"] = str(copy.get("name") or "").strip()
+        copy["region"] = str(copy.get("region") or "").strip()
+        try:
+            copy["lat"] = round(float(copy.get("lat", 0.0)), 4)
+            copy["lon"] = round(float(copy.get("lon", 0.0)), 4)
+        except (TypeError, ValueError):
+            copy["lat"], copy["lon"] = 0.0, 0.0
+        copy["primary"] = bool(copy.get("primary", False))
     return copy
 
 
